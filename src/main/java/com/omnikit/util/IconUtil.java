@@ -17,7 +17,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * 为 MySQL / PostgreSQL 生成小尺寸程序化图标，供 ComboBox、JTable、JLabel 等组件使用。
+ * 为 MySQL / PostgreSQL / Taos 生成小尺寸程序化图标，供 ComboBox、JTable、JLabel 等组件使用。
  */
 public final class IconUtil {
     
@@ -31,6 +31,8 @@ public final class IconUtil {
     private static ImageIcon mysqlIcon;
     
     private static ImageIcon postgresqlIcon;
+    
+    private static ImageIcon taosIcon;
     
     private static ImageIcon javaIcon;
     
@@ -77,6 +79,12 @@ public final class IconUtil {
                 postgresqlIcon = loadSvgIcon("assets/postgresql.svg");
             }
             return postgresqlIcon;
+        }
+        if (dbType == DbType.TAOS) {
+            if (taosIcon == null) {
+                taosIcon = loadSvgIcon("assets/taos.svg");
+            }
+            return taosIcon;
         }
         if (mysqlIcon == null) {
             mysqlIcon = loadSvgIcon("assets/mysql.svg");
@@ -242,6 +250,9 @@ public final class IconUtil {
     private static ImageIcon createFallbackIcon(String resourceName) {
         if (resourceName.contains("postgresql")) {
             return createPostgreSqlIcon();
+        }
+        if (resourceName.contains("taos")) {
+            return createLetterIcon('T', new Color(0x00A6A6));
         }
         if (resourceName.contains("java")) {
             return createLetterIcon('J', new Color(0xE76F00));

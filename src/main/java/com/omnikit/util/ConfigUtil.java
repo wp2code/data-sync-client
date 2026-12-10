@@ -271,4 +271,30 @@ public final class ConfigUtil {
     public static Long findKafkaTopicId(Long connectionId, String topicName) {
         return SQLiteConfigUtil.getInstance().findKafkaTopicId(connectionId, topicName);
     }
+    
+    /**
+     * 以集群最新 Topic 列表为准同步本地记录：新增集群中出现的 Topic，移除本地已不存在的 Topic。
+     *
+     * @return int[]{新增数, 移除数}
+     */
+    public static int[] syncKafkaTopics(Long connectionId, List<String> clusterTopics) {
+        List<String> localTopics = loadKafkaTopics(connectionId).stream()
+                .map(KafkaTopic::getTopicName).toList();
+        int added = 0;
+        for (String topicName : clusterTopics) {
+            if (!localTopics.contains(topicName) && saveKafkaTopic(connectionId, topicName, null)) {
+                added++;
+            }
+        }
+        int removed = 0;
+        for (String topicName : localTopics) {
+            if (!clusterTopics.contains(topicName)) {
+                Long topicId = findKafkaTopicId(connectionId, topicName);
+                if (topicId != null && deleteKafkaTopic(topicId)) {
+                    removed++;
+                }
+            }
+        }
+        return new int[] {added, removed};
+    }
 }

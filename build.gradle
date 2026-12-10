@@ -66,6 +66,9 @@ dependencies {
     // PostgreSQL 官方 JDBC 驱动
     implementation 'org.postgresql:postgresql:42.7.3'
 
+    // TDengine（Taos）JDBC 驱动：WebSocket 纯 Java 实现，无需安装本地客户端库
+    implementation 'com.taosdata.jdbc:taos-jdbcdriver:3.7.9'
+
     // SQLite 本地持久化驱动
     implementation 'org.xerial:sqlite-jdbc:3.45.2.0'
 

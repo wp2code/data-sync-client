@@ -14,10 +14,15 @@ import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import org.apache.kafka.clients.admin.AdminClient;
+import org.apache.kafka.clients.admin.ConsumerGroupListing;
+import org.apache.kafka.clients.admin.ListConsumerGroupOffsetsResult;
+import org.apache.kafka.clients.admin.ListConsumerGroupOffsetsSpec;
 import org.apache.kafka.clients.admin.ListTopicsOptions;
+import org.apache.kafka.clients.admin.NewTopic;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
+import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerRecord;
@@ -142,6 +147,115 @@ public final class KafkaPushService {
         try (AdminClient admin = AdminClient.create(buildAdminProps(conn))) {
             return new ArrayList<>(admin.listTopics(new ListTopicsOptions().listInternal(false))
                     .names().get(QUERY_TIMEOUT_MS + CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS));
+        }
+    }
+    
+    /**
+     * 列出集群中的全部消费组 ID（按字典序排序），供 Topic 查询页选择参照组判断消息是否已消费。
+     */
+    public static List<String> listConsumerGroups(KafkaConnection conn) throws Exception {
+        try (AdminClient admin = AdminClient.create(buildAdminProps(conn))) {
+            return admin.listConsumerGroups().all()
+                    .get(QUERY_TIMEOUT_MS + CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                    .stream()
+                    .map(ConsumerGroupListing::groupId)
+                    .sorted()
+                    .toList();
+        }
+    }
+
+    /**
+     * 列出对指定 Topic 有已提交位点的消费组（仅这些组与该 Topic 的消费状态相关）。
+     *
+     * @param conn Kafka 连接配置
+     * @param topic 目标 Topic
+     * @return 该 Topic 相关消费组 ID（字典序）；Topic 为空时返回空列表
+     */
+    public static List<String> listConsumerGroupsForTopic(KafkaConnection conn, String topic) throws Exception {
+        if (topic == null || topic.isBlank()) {
+            return List.of();
+        }
+        try (AdminClient admin = AdminClient.create(buildAdminProps(conn))) {
+            List<String> groupIds = admin.listConsumerGroups().all()
+                    .get(QUERY_TIMEOUT_MS + CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                    .stream()
+                    .map(ConsumerGroupListing::groupId)
+                    .toList();
+            if (groupIds.isEmpty()) {
+                return List.of();
+            }
+            // 一次性批量拉取各组已提交位点，再按 Topic 过滤（对 Topic 有提交位点即视为该 Topic 的消费组）
+            Map<String, ListConsumerGroupOffsetsSpec> specs = new LinkedHashMap<>();
+            for (String groupId : groupIds) {
+                specs.put(groupId, new ListConsumerGroupOffsetsSpec());
+            }
+            ListConsumerGroupOffsetsResult offsetsResult = admin.listConsumerGroupOffsets(specs);
+            List<String> result = new ArrayList<>();
+            for (String groupId : groupIds) {
+                try {
+                    Map<TopicPartition, OffsetAndMetadata> offsets = offsetsResult
+                            .partitionsToOffsetAndMetadata(groupId)
+                            .get(QUERY_TIMEOUT_MS + CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+                    if (offsets.keySet().stream().anyMatch(tp -> topic.equals(tp.topic()))) {
+                        result.add(groupId);
+                    }
+                } catch (Exception ignored) {
+                    // 单个组位点查询失败（如组刚被删除）时跳过，不影响其余组
+                }
+            }
+            result.sort(null);
+            return result;
+        }
+    }
+
+    /**
+     * 查询指定消费组对目标 Topic 各分区的已提交位点。
+     *
+     * @return partition -> committed offset；该组未提交过对应分区时不含该条目
+     */
+    public static Map<Integer, Long> getCommittedOffsets(KafkaConnection conn, String groupId, String topic) throws Exception {
+        if (groupId == null || groupId.isBlank()) {
+            return Map.of();
+        }
+        try (AdminClient admin = AdminClient.create(buildAdminProps(conn))) {
+            Map<TopicPartition, OffsetAndMetadata> offsets = admin.listConsumerGroupOffsets(groupId)
+                    .partitionsToOffsetAndMetadata().get(QUERY_TIMEOUT_MS + CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+            Map<Integer, Long> result = new LinkedHashMap<>();
+            offsets.forEach((tp, metadata) -> {
+                if (topic.equals(tp.topic()) && metadata != null) {
+                    result.put(tp.partition(), metadata.offset());
+                }
+            });
+            return result;
+        }
+    }
+
+    /**
+     * 手动创建 Topic：按指定分区数与副本数新建，已存在时由 Kafka 返回错误。
+     *
+     * @param conn Kafka 连接配置
+     * @param topic Topic 名称
+     * @param partitions 分区数（至少 1）
+     * @param replicationFactor 副本数（至少 1，不能超过集群 Broker 数）
+     * @throws Exception 创建失败（名称非法、已存在、集群不可达、副本数超限等）
+     */
+    public static void createTopic(KafkaConnection conn, String topic, int partitions, short replicationFactor)
+            throws Exception {
+        try (AdminClient admin = AdminClient.create(buildAdminProps(conn))) {
+            admin.createTopics(java.util.List.of(new NewTopic(topic, partitions, replicationFactor)))
+                    .all().get(QUERY_TIMEOUT_MS + CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+        }
+    }
+    
+    /**
+     * 删除 Topic（不可逆，集群中该 Topic 的数据将全部丢失）。
+     *
+     * @throws Exception 删除失败（Topic 不存在、集群不可达、无权限等）
+     */
+    public static void deleteTopic(KafkaConnection conn, String topic) throws Exception {
+        try (AdminClient admin = AdminClient.create(buildAdminProps(conn))) {
+            admin.deleteTopics(java.util.List.of(topic))
+                    .all().get(QUERY_TIMEOUT_MS + CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS);
         }
     }
     

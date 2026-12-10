@@ -6,7 +6,7 @@ import lombok.Getter;
 import lombok.Setter;
 
 /**
- * 数据源配置实体类 统一封装源库/目标库的连接参数，提供 MySQL / PostgreSQL 的 JDBC URL 自动生成能力
+ * 数据源配置实体类 统一封装源库/目标库的连接参数，提供 MySQL / PostgreSQL / Taos 的 JDBC URL 自动生成能力
  * <p>
  * 常规字段的访问器由 Lombok 的 {@code @Getter/@Setter} 生成；{@code dbType} 与 {@code schema} 存在自定义逻辑，仍手写访问器。
  */
@@ -102,6 +102,10 @@ public class DataSource {
                 url += "?currentSchema=" + schema;
             }
             return url;
+        }
+        if (dbType == DbType.TAOS) {
+            // TDengine WebSocket 连接（taosAdapter，默认端口 6041）
+            return String.format("jdbc:TAOS-WS://%s:%s/%s", host, port, dbName);
         }
         // 默认 MySQL
         return String.format("jdbc:mysql://%s:%s/%s?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Shanghai", host, port, dbName);

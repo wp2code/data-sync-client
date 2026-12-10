@@ -13,6 +13,7 @@ import com.omnikit.core.ProcessContainerService;
 import com.omnikit.model.ProgramConfig;
 import com.omnikit.ui.UiConstants;
 import com.omnikit.util.ConfigUtil;
+import com.omnikit.util.ConsoleLogStyler;
 import com.omnikit.util.GlobalUtil;
 import com.omnikit.util.IconUtil;
 import com.omnikit.util.ProgramConfigTransferUtil;
@@ -154,6 +155,11 @@ public class ProgramContainerPanel extends AbsJPanl {
      * 停止命令输入框（仅「其它」程序类型显示）：配置后停止时优先执行该命令优雅退出
      */
     private JTextField stopCommandField;
+
+    /**
+     * 停止命令旁的「执行」按钮（仅「其它」程序类型显示）：手动执行一次输入的停止命令，便于测试
+     */
+    private JButton executeStopBtn;
     
     private JTextField remarkField;
     
@@ -192,6 +198,11 @@ public class ProgramContainerPanel extends AbsJPanl {
     private JPanel jrePathRow;
     
     private JPanel pythonPathRow;
+
+    /**
+     * 停止命令行：输入框 + 手动执行按钮（仅「其它」程序类型显示）
+     */
+    private JPanel stopCommandRow;
     
     /**
      * 常用参数标签行：按程序类型重建，点击标签把参数名写入对应输入框（Java 写「JVM 参数」，其它类型写「参数」）
@@ -294,7 +305,7 @@ public class ProgramContainerPanel extends AbsJPanl {
     
     private JLabel statusLabel;
     
-    private JTextArea consoleArea;
+    private JTextPane consoleArea;
     
     /**
      * 全屏日志窗口：同一次只保留一个实例，重复点击时置顶复用
@@ -551,6 +562,14 @@ public class ProgramContainerPanel extends AbsJPanl {
         pythonPathRow = new JPanel(new BorderLayout(5, 0));
         pythonPathRow.add(pythonPathField, BorderLayout.CENTER);
         pythonPathRow.add(browsePythonBtn, BorderLayout.EAST);
+
+        // 停止命令行：输入框 + 手动执行按钮（仅「其它」程序显示）
+        executeStopBtn = ButtonFactory.createToolbar("执行");
+        executeStopBtn.setToolTipText("手动执行一次左侧填写的停止命令，输出写入控制台日志；程序未运行时也可执行");
+        executeStopBtn.addActionListener(e -> executeStopCommand());
+        stopCommandRow = new JPanel(new BorderLayout(5, 0));
+        stopCommandRow.add(stopCommandField, BorderLayout.CENTER);
+        stopCommandRow.add(executeStopBtn, BorderLayout.EAST);
         
         // 折叠区标题：JVM 参数 / 参数 / 环境变量 收进同一区块，标题块右对齐（最右侧为 ▸/▾ 箭头），默认收起
         advancedArrow = new JLabel(IconUtil.getGroupArrowIcon(false));
@@ -798,7 +817,7 @@ public class ProgramContainerPanel extends AbsJPanl {
             } else if (ProgramConfig.TYPE_PYTHON.equals(selectedTypeValue())) {
                 rows.add(new JComponent[] {formLabel("Python:"), pythonPathRow});
             } else if (ProgramConfig.TYPE_OTHER.equals(selectedTypeValue())) {
-                rows.add(new JComponent[] {formLabel("停止命令:"), stopCommandField});
+                rows.add(new JComponent[] {formLabel("停止命令:"), stopCommandRow});
             }
             rows.add(new JComponent[] {formLabel("工作目录:"), workDirRow});
         }
@@ -1045,16 +1064,15 @@ public class ProgramContainerPanel extends AbsJPanl {
         consoleToolbar.add(btnPanel, BorderLayout.WEST);
         consoleToolbar.add(statusLabel, BorderLayout.EAST);
         
-        consoleArea = new JTextArea();
+        consoleArea = new JTextPane();
         consoleArea.setFont(UiConstants.FONT_MONO_12);
         consoleArea.setBackground(UiConstants.COLOR_LOG_BG);
         consoleArea.setForeground(UiConstants.COLOR_LOG_FG);
         consoleArea.setCaretColor(UiConstants.COLOR_LOG_FG);
         consoleArea.setEditable(false);
-        consoleArea.setLineWrap(true);
-        consoleArea.setWrapStyleWord(true);
         consoleArea.setBorder(new EmptyBorder(8, 8, 8, 8));
         consoleArea.setToolTipText("双击展示放大，再次双击恢复");
+        ConsoleLogStyler.installLinkHandler(consoleArea);
         attachConsolePopupMenu();
         attachConsoleFullscreenToggle();
         JScrollPane consoleScroll = new JScrollPane(consoleArea);
@@ -1211,11 +1229,24 @@ public class ProgramContainerPanel extends AbsJPanl {
         if (consoleLogDialog == null || !consoleLogDialog.isShowing()) {
             return;
         }
+        String text = currentConsoleSnapshot();
         if (selectedConfig != null) {
-            consoleLogDialog.showLog(selectedConfig.getId(), selectedConfig.getName(), consoleArea.getText());
-            return;
+            consoleLogDialog.showLog(selectedConfig.getId(), selectedConfig.getName(), text);
+        } else {
+            consoleLogDialog.showLog(null, "未选择程序", text);
         }
-        consoleLogDialog.showLog(null, "未选择程序", consoleArea.getText());
+    }
+    
+    /**
+     * 当前控制台日志快照：优先取服务端原始缓冲（保留 ANSI 颜色转义供全屏日志重新着色），
+     * 无会话时回退到控制台可见文本
+     */
+    private String currentConsoleSnapshot() {
+        if (selectedConfig == null) {
+            return consoleArea.getText();
+        }
+        List<String> logs = PROCESS_SERVICE.getLogBuffer(selectedConfig.getId());
+        return logs.isEmpty() ? consoleArea.getText() : String.join("\n", logs) + "\n";
     }
     
     /**
@@ -2115,6 +2146,36 @@ public class ProgramContainerPanel extends AbsJPanl {
             SwingUtilities.invokeLater(this::updateActionState);
         }, "program-container-stop").start();
     }
+
+    /**
+     * 手动执行停止命令：取表单当前输入（未保存也生效），输出写入控制台日志。
+     * 执行放后台线程避免阻塞 EDT，期间禁用按钮防重复点击。
+     */
+    private void executeStopCommand() {
+        String command = stopCommandField.getText() == null ? "" : stopCommandField.getText().trim();
+        if (command.isEmpty()) {
+            JOptionPane.showMessageDialog(this, "请先填写停止命令", "提示", JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+        ProgramConfig config = new ProgramConfig();
+        config.setStopCommand(command);
+        config.setWorkDir(workDirField.getText() == null ? "" : workDirField.getText().trim());
+        config.setEnvVars(envVarsField.getText() == null ? "" : envVarsField.getText().trim());
+        if (selectedConfig != null) {
+            config.setId(selectedConfig.getId());
+            config.setName(selectedConfig.getName());
+        }
+        executeStopBtn.setEnabled(false);
+        new Thread(() -> {
+            String error = PROCESS_SERVICE.executeStopCommandOnce(config, this::onOutputLine);
+            SwingUtilities.invokeLater(() -> {
+                if (error != null) {
+                    JOptionPane.showMessageDialog(this, error, "执行失败", JOptionPane.WARNING_MESSAGE);
+                }
+                executeStopBtn.setEnabled(true);
+            });
+        }, "program-container-execute-stop").start();
+    }
     
     private void restartProgram() {
         if (selectedConfig == null) {
@@ -2179,7 +2240,7 @@ public class ProgramContainerPanel extends AbsJPanl {
     
     private void clearConsole() {
         pendingOutput.clear();
-        consoleArea.setText("");
+        ConsoleLogStyler.setText(consoleArea, "");
         if (selectedConfig != null) {
             PROCESS_SERVICE.clearLog(selectedConfig.getId());
         }
@@ -2191,7 +2252,7 @@ public class ProgramContainerPanel extends AbsJPanl {
      */
     private void clearProgramLogs(long id) {
         pendingOutput.clear();
-        consoleArea.setText("");
+        ConsoleLogStyler.setText(consoleArea, "");
         PROCESS_SERVICE.clearLog(id);
         // 同步清空磁盘日志文件记录（data/program-logs/<id>.log）
         PROCESS_SERVICE.clearLogFile(id);
@@ -2251,11 +2312,11 @@ public class ProgramContainerPanel extends AbsJPanl {
             }
             List<String> logs = PROCESS_SERVICE.getLogBuffer(id);
             String text = logs.isEmpty() ? "" : String.join("\n", logs) + "\n";
-            consoleArea.setText(text);
+            ConsoleLogStyler.setText(consoleArea, text);
             consoleArea.setCaretPosition(consoleArea.getDocument().getLength());
             PROCESS_SERVICE.attachListener(id, this::onOutputLine, this::onStateChanged);
         } else {
-            consoleArea.setText("");
+            ConsoleLogStyler.setText(consoleArea, "");
         }
         // 全屏日志窗口已打开时切换到对应程序的页签，其它程序已打开的页签内容保留不替换
         showCurrentConsoleLogTab();
@@ -2292,7 +2353,7 @@ public class ProgramContainerPanel extends AbsJPanl {
             sb.append(line).append('\n');
         }
         String text = sb.toString();
-        consoleArea.append(text);
+        ConsoleLogStyler.appendText(consoleArea, text);
         consoleArea.setCaretPosition(consoleArea.getDocument().getLength());
         // 全屏日志窗口已打开时同步追加到当前程序的页签
         if (consoleLogDialog != null && consoleLogDialog.isShowing()) {

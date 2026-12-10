@@ -547,6 +547,68 @@ public class ProcessContainerService {
     }
 
     /**
+     * 手动执行一次「停止命令」：供「其他程序」表单中停止命令旁的「执行」按钮测试使用。
+     * 与 {@link #runStopCommand} 共用命令解析、工作目录与环境变量逻辑，但输出直接经 {@code log}
+     * 回传控制台（不依赖日志 tail，程序未运行时同样能看到输出）。
+     * <p>这是阻塞方法（上限 {@value #STOP_COMMAND_TIMEOUT_MS} 毫秒），禁止在 EDT 调用；
+     * {@code log} 回调在后台线程触发，UI 侧需自行切换回事件分发线程。</p>
+     *
+     * @return 未配置或执行失败返回错误提示，成功返回 null
+     */
+    public String executeStopCommandOnce(ProgramConfig config, Consumer<String> log) {
+        String stopCommand = config.getStopCommand();
+        if (stopCommand == null || stopCommand.isBlank()) {
+            return "未配置停止命令";
+        }
+        String commandLine = stopCommand.trim();
+        log.accept("[容器] 手动执行停止命令: " + commandLine);
+        File workDir = resolveWorkDir(config);
+        List<String> parsed = parseCommandTokens(commandLine, workDir);
+        List<String> command = new ArrayList<>();
+        addProgramWithWrap(command, parsed.get(0));
+        command.addAll(parsed.subList(1, parsed.size()));
+        ProcessBuilder pb = new ProcessBuilder(command);
+        if (workDir != null) {
+            pb.directory(workDir);
+        }
+        Map<String, String> envVars = parseEnvVars(config.getEnvVars());
+        if (!envVars.isEmpty()) {
+            pb.environment().putAll(envVars);
+        }
+        // 合并 stdout/stderr 并直接读取回传控制台：避免依赖会话 tail（程序未运行时无 tail 线程）
+        pb.redirectErrorStream(true);
+        try {
+            Process process = pb.start();
+            Thread reader = new Thread(() -> {
+                try (BufferedReader r = new BufferedReader(new EncodingDetectReader(process.getInputStream(), OUTPUT_CHARSET))) {
+                    String line;
+                    while ((line = r.readLine()) != null) {
+                        log.accept(line);
+                    }
+                } catch (IOException e) {
+                    logger.debug("[ProgramContainer] 读取停止命令输出失败: {}", e.getMessage());
+                }
+            }, "program-container-stop-reader");
+            reader.setDaemon(true);
+            reader.start();
+            if (!process.waitFor(STOP_COMMAND_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                log.accept("[容器] 停止命令执行超时，强制结束");
+                process.destroyForcibly();
+                process.waitFor(2, TimeUnit.SECONDS);
+            }
+            reader.join(1000);
+            return null;
+        } catch (IOException e) {
+            log.accept("[容器] 停止命令执行失败: " + e.getMessage());
+            logger.warn("[ProgramContainer] 手动执行停止命令失败: {}", commandLine, e);
+            return "停止命令执行失败: " + e.getMessage();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return "停止命令执行被中断";
+        }
+    }
+
+    /**
      * 重启指定程序：先停止（阻塞至退出），再按会话内保存的配置与回调重新启动。
      *
      * @return 重启成功返回 null，失败返回错误提示

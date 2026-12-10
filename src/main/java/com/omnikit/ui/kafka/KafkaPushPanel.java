@@ -7,6 +7,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.omnikit.components.AbsJPanl;
 import com.omnikit.components.ButtonFactory;
 import com.omnikit.components.ChildLayoutPanel;
+import com.omnikit.components.ComboWithButton;
 import com.omnikit.components.FilterComboBox;
 import com.omnikit.core.KafkaPushService;
 import com.omnikit.model.KafkaConnection;
@@ -152,23 +153,37 @@ public class KafkaPushPanel extends AbsJPanl {
         
         // ── 顶栏共用：Topic 选择 + 刷新（消息推送与 Topic 查询页签共用同一选择） ──
         topicCombo = new FilterComboBox<>();
-        topicCombo.setPreferredSize(new Dimension(280, 28));
         // 选中 Topic 后按连接维度记忆，刷新分区下拉框，并清空 Topic 查询页签的旧结果
         topicCombo.addActionListener(e -> {
             saveSelectedTopic();
             refreshTopicPartitions();
             topicQueryPanel.clearResults();
+            // Topic 变化后消费组列表随之变化，按新 Topic 重新加载
+            if (!suppressTopicEvents) {
+                topicQueryPanel.refreshConsumerGroups(getSelectedConnection());
+            }
         });
-        JButton fetchTopicBtn = ButtonFactory.createToolbar("刷新");
-        fetchTopicBtn.addActionListener(e -> fetchTopicsFromCluster());
+        // 下拉 + 刷新按钮组合为一个整体组件（与消费组选择使用同一组件）
+        ComboWithButton<String> topicSelector = new ComboWithButton<>(topicCombo, "刷新", "从集群刷新 Topic 列表", 320);
+        topicSelector.getButton().addActionListener(e -> fetchTopicsFromCluster());
+        // Topic 新建/删除收进「更多操作」下拉，保持顶栏简洁
+        JButton moreBtn = ButtonFactory.createToolbar("更多操作 ▼");
+        JPopupMenu moreMenu = new JPopupMenu();
+        JMenuItem createTopicItem = new JMenuItem("新建 Topic");
+        createTopicItem.addActionListener(e -> showCreateTopicDialog());
+        JMenuItem deleteTopicItem = new JMenuItem("删除 Topic");
+        deleteTopicItem.addActionListener(e -> deleteSelectedTopic());
+        moreMenu.add(createTopicItem);
+        moreMenu.add(deleteTopicItem);
+        moreBtn.addActionListener(e -> moreMenu.show(moreBtn, 0, moreBtn.getHeight()));
         
         ChildLayoutPanel topPanel = new ChildLayoutPanel(new Insets(0, 4, 0, 4), ChildLayoutPanel.LayoutType.RIGHT);
         topPanel.add(new JLabel("连接："));
         topPanel.add(connectionCombo);
         topPanel.add(manageConnBtn);
         topPanel.add(new JLabel("Topic："));
-        topPanel.add(topicCombo);
-        topPanel.add(fetchTopicBtn);
+        topPanel.add(topicSelector);
+        topPanel.add(moreBtn);
         JPanel headerPanel = new JPanel(new BorderLayout());
         headerPanel.add(topPanel, BorderLayout.EAST);
         add(headerPanel, BorderLayout.NORTH);
@@ -556,6 +571,7 @@ public class KafkaPushPanel extends AbsJPanl {
             activeConnection = null;
             topicCombo.removeAllItems();
             topicQueryPanel.clearResults();
+            topicQueryPanel.refreshConsumerGroups(null);
             return;
         }
         // 切换连接：先关闭之前的连接，再打开新连接
@@ -570,6 +586,8 @@ public class KafkaPushPanel extends AbsJPanl {
         // 记住选中的连接，下次打开面板自动选中
         ConfigUtil.setAppConfig(KAFKA_SELECTED_CONN_KEY, String.valueOf(conn.getId()));
         List<String> topicNames = loadTopicsIntoCombo(conn);
+        // Topic 确定后再按当前 Topic 拉取相关消费组（消费组列表随 Topic 变化）
+        topicQueryPanel.refreshConsumerGroups(conn);
         // 连接选中/切换成功后自动获取集群已有 Topic（静默合并，失败不打断）
         autoFetchTopics(conn);
     }
@@ -673,7 +691,7 @@ public class KafkaPushPanel extends AbsJPanl {
     }
     
     /**
-     * 后台自动拉取集群 Topic：成功后合并进该连接的 Topic 配置（已存在的忽略）， 刷新下拉框；失败时仅在日志区提示，不打断操作
+     * 后台自动拉取集群 Topic：成功后以集群最新列表为准同步本地记录，刷新下拉框；失败时仅在日志区提示，不打断操作
      */
     private void autoFetchTopics(KafkaConnection conn) {
         SwingWorker<List<String>, Void> worker = new SwingWorker<List<String>, Void>() {
@@ -690,19 +708,13 @@ public class KafkaPushPanel extends AbsJPanl {
                 }
                 try {
                     List<String> topics = get();
-                    int added = 0;
-                    for (String topicName : topics) {
-                        if (ConfigUtil.saveKafkaTopic(conn.getId(), topicName, null)) {
-                            added++;
-                        }
-                    }
-                    if (added > 0) {
+                    int[] delta = ConfigUtil.syncKafkaTopics(conn.getId(), topics);
+                    if (delta[0] > 0 || delta[1] > 0) {
                         loadTopicsIntoCombo(conn);
-                        appendLog(LogUtil.success("[KAFKA] 自动获取集群 Topic 完成：共 " + topics.size() + " 个，新增保存 " + added + " 个"));
-                        setStatus("自动获取 Topic 完成：共 " + topics.size() + " 个，新增 " + added + " 个");
-                    } else {
-                        setStatus("集群 Topic 已同步（共 " + topics.size() + " 个）");
                     }
+                    appendLog(LogUtil.success("[KAFKA] 自动获取集群 Topic 完成：共 " + topics.size()
+                            + " 个，新增 " + delta[0] + " 个，移除 " + delta[1] + " 个"));
+                    setStatus("集群 Topic 已同步：共 " + topics.size() + " 个，新增 " + delta[0] + "，移除 " + delta[1]);
                 } catch (Exception ex) {
                     appendLog(LogUtil.warn("[KAFKA] 自动获取 Topic 失败：" + KafkaPushService.friendlyError(ex)));
                     setStatus("自动获取 Topic 失败");
@@ -716,7 +728,7 @@ public class KafkaPushPanel extends AbsJPanl {
     // ────────── Topic 获取 ──────────
     
     /**
-     * 从集群实时获取 Topic 列表：结果合并进该连接的 Topic 配置（已存在的忽略），并刷新下拉框
+     * 从集群实时获取 Topic 列表：以集群最新列表为准同步本地记录，并刷新下拉框
      */
     private void fetchTopicsFromCluster() {
         KafkaConnection conn = getSelectedConnection();
@@ -737,18 +749,187 @@ public class KafkaPushPanel extends AbsJPanl {
             protected void done() {
                 try {
                     List<String> topics = get();
-                    int added = 0;
-                    for (String topicName : topics) {
-                        if (ConfigUtil.saveKafkaTopic(target.getId(), topicName, null)) {
-                            added++;
-                        }
-                    }
-                    appendLog(LogUtil.success("[KAFKA] 共 " + topics.size() + " 个 Topic，新增保存 " + added + " 个"));
+                    int[] delta = ConfigUtil.syncKafkaTopics(target.getId(), topics);
+                    appendLog(LogUtil.success("[KAFKA] 共 " + topics.size() + " 个 Topic，新增 " + delta[0] + " 个，移除 " + delta[1] + " 个"));
                     onConnectionChanged();
-                    setStatus("获取 Topic 完成：共 " + topics.size() + " 个，新增 " + added + " 个");
+                    setStatus("获取 Topic 完成：共 " + topics.size() + " 个，新增 " + delta[0] + "，移除 " + delta[1]);
                 } catch (Exception ex) {
                     appendLog(LogUtil.failed("[KAFKA] 查询 Topic 失败：" + KafkaPushService.friendlyError(ex)));
                     setStatus("查询 Topic 失败：" + ex.getMessage());
+                }
+            }
+        }.execute();
+    }
+    
+    /**
+     * 手动创建 Topic 弹窗：输入名称、分区数、副本数，校验通过后异步创建；成功后保存到本地 Topic 列表并自动选中
+     */
+    private void showCreateTopicDialog() {
+        KafkaConnection conn = getSelectedConnection();
+        if (conn == null || conn.getId() == null) {
+            JOptionPane.showMessageDialog(this, "请先选择 Kafka 连接", "新建 Topic", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        
+        JTextField nameField = new JTextField(20);
+        JSpinner partitionSpinner = new JSpinner(new SpinnerNumberModel(1, 1, 1000, 1));
+        JSpinner replicaSpinner = new JSpinner(new SpinnerNumberModel(1, 1, 100, 1));
+        JLabel hintLabel = new JLabel(" ");
+        hintLabel.setForeground(Color.RED);
+        hintLabel.setFont(UiConstants.FONT_SANS_10);
+        JPanel form = new JPanel(new GridBagLayout());
+        GridBagConstraints c = new GridBagConstraints();
+        c.insets = new Insets(6, 8, 6, 8);
+        c.anchor = GridBagConstraints.EAST;
+        c.gridx = 0;
+        c.gridy = 0;
+        form.add(new JLabel("Topic 名称："), c);
+        c.gridx = 1;
+        c.anchor = GridBagConstraints.WEST;
+        form.add(nameField, c);
+        c.gridx = 0;
+        c.gridy = 1;
+        c.anchor = GridBagConstraints.EAST;
+        form.add(new JLabel("分区数："), c);
+        c.gridx = 1;
+        c.anchor = GridBagConstraints.WEST;
+        form.add(partitionSpinner, c);
+        c.gridx = 0;
+        c.gridy = 2;
+        c.anchor = GridBagConstraints.EAST;
+        form.add(new JLabel("副本数："), c);
+        c.gridx = 1;
+        c.anchor = GridBagConstraints.WEST;
+        form.add(replicaSpinner, c);
+        c.gridx = 1;
+        c.gridy = 3;
+        c.fill = GridBagConstraints.HORIZONTAL;
+        form.add(hintLabel, c);
+        
+        JButton okBtn = ButtonFactory.createPrimary("创建");
+        JButton cancelBtn = ButtonFactory.createSecondary("取消");
+        JPanel buttonPanel = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
+        buttonPanel.add(cancelBtn);
+        buttonPanel.add(okBtn);
+        JPanel content = new JPanel(new BorderLayout(0, 10));
+        content.add(form, BorderLayout.CENTER);
+        content.add(buttonPanel, BorderLayout.SOUTH);
+        
+        java.awt.Frame owner = (java.awt.Frame) javax.swing.SwingUtilities.getAncestorOfClass(java.awt.Frame.class, this);
+        JDialog dialog = new JDialog(owner, "新建 Topic", true);
+        dialog.setContentPane(content);
+        dialog.getRootPane().setDefaultButton(okBtn);
+        dialog.setDefaultCloseOperation(JDialog.DISPOSE_ON_CLOSE);
+        dialog.pack();
+        dialog.setResizable(false);
+        dialog.setLocationRelativeTo(this);
+        
+        final KafkaConnection target = conn;
+        okBtn.addActionListener(e -> {
+            String topicName = nameField.getText().trim();
+            // Kafka Topic 命名规则：字母数字、点、下划线、连字符，长度 1~249，且不能为 . 或 ..
+            if (topicName.isEmpty() || topicName.length() > 249 || !topicName.matches("[A-Za-z0-9._-]+")
+                    || topicName.equals(".") || topicName.equals("..")) {
+                hintLabel.setText("Topic 名称不合法（字母数字、.、_、-，长度 1~249）");
+                JOptionPane.showMessageDialog(dialog, hintLabel.getText(), "新建 Topic", JOptionPane.WARNING_MESSAGE);
+                return;
+            }
+            if (ConfigUtil.loadKafkaTopics(target.getId()).stream().anyMatch(t -> t.getTopicName().equals(topicName))) {
+                hintLabel.setText("Topic「" + topicName + "」已存在于当前连接的 Topic 列表");
+                JOptionPane.showMessageDialog(dialog, hintLabel.getText(), "新建 Topic", JOptionPane.WARNING_MESSAGE);
+                return;
+            }
+            int partitions = (Integer) partitionSpinner.getValue();
+            short replicas = ((Integer) replicaSpinner.getValue()).shortValue();
+            dialog.dispose();
+            setStatus("正在创建 Topic：" + topicName);
+            appendLog(LogUtil.warn("[KAFKA] 创建 Topic → " + topicName + "（分区 " + partitions + "，副本 " + replicas + "）"));
+            new SwingWorker<Void, Void>() {
+                @Override
+                protected Void doInBackground() throws Exception {
+                    KafkaPushService.createTopic(target, topicName, partitions, replicas);
+                    return null;
+                }
+                
+                @Override
+                protected void done() {
+                    try {
+                        get();
+                        ConfigUtil.saveKafkaTopic(target.getId(), topicName, null);
+                        ConfigUtil.setAppConfig(pushTopicKey(target), topicName);
+                        loadTopicsIntoCombo(target);
+                        topicQueryPanel.refreshConsumerGroups(target);
+                        appendLog(LogUtil.success("[KAFKA] Topic 创建成功：" + topicName));
+                        setStatus("Topic 创建成功：" + topicName);
+                    } catch (Exception ex) {
+                        String error = KafkaPushService.friendlyError(ex);
+                        JOptionPane.showMessageDialog(KafkaPushPanel.this, "Topic 创建失败：" + error,
+                                "新建 Topic", JOptionPane.ERROR_MESSAGE);
+                        appendLog(LogUtil.failed("[KAFKA] Topic 创建失败：" + error));
+                        setStatus("Topic 创建失败：" + topicName);
+                    }
+                }
+            }.execute();
+        });
+        cancelBtn.addActionListener(e -> dialog.dispose());
+        dialog.setVisible(true);
+    }
+    
+    /**
+     * 删除当前选中的 Topic：二次确认后从集群删除，并同步移除本地 Topic 配置、刷新下拉框
+     */
+    private void deleteSelectedTopic() {
+        KafkaConnection conn = getSelectedConnection();
+        String topic = getSelectedTopic();
+        if (conn == null || conn.getId() == null || topic == null || topic.isBlank()) {
+            JOptionPane.showMessageDialog(this, "请先在顶部选择连接和 Topic", "删除 Topic", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        int confirm = JOptionPane.showConfirmDialog(this,
+                "确定删除 Topic「" + topic + "」？\n\n此操作将从 Kafka 集群中删除该 Topic 及其全部消息，且无法恢复。",
+                "删除 Topic", JOptionPane.OK_CANCEL_OPTION, JOptionPane.WARNING_MESSAGE);
+        if (confirm != JOptionPane.OK_OPTION) {
+            appendLog("[KAFKA] 删除 Topic 已取消：" + topic);
+            return;
+        }
+        final KafkaConnection target = conn;
+        final String targetTopic = topic;
+        setStatus("正在删除 Topic：" + targetTopic);
+        appendLog(LogUtil.warn("[KAFKA] 删除 Topic → " + targetTopic));
+        new SwingWorker<Void, Void>() {
+            @Override
+            protected Void doInBackground() throws Exception {
+                KafkaPushService.deleteTopic(target, targetTopic);
+                return null;
+            }
+            
+            @Override
+            protected void done() {
+                try {
+                    get();
+                    // 集群删除成功后再同步移除本地配置
+                    Long topicId = ConfigUtil.findKafkaTopicId(target.getId(), targetTopic);
+                    if (topicId != null) {
+                        ConfigUtil.deleteKafkaTopic(topicId);
+                    }
+                    if (targetTopic.equals(ConfigUtil.getAppConfig(pushTopicKey(target), ""))) {
+                        ConfigUtil.setAppConfig(pushTopicKey(target), "");
+                    }
+                    appendLog(LogUtil.success("[KAFKA] Topic 删除成功：" + targetTopic));
+                    setStatus("Topic 删除成功：" + targetTopic);
+                    // 结果返回时用户已切换连接，不刷新当前 UI
+                    if (getSelectedConnection() != target) {
+                        return;
+                    }
+                    topicQueryPanel.clearResults();
+                    loadTopicsIntoCombo(target);
+                    topicQueryPanel.refreshConsumerGroups(target);
+                } catch (Exception ex) {
+                    String error = KafkaPushService.friendlyError(ex);
+                    JOptionPane.showMessageDialog(KafkaPushPanel.this, "Topic 删除失败：" + error,
+                            "删除 Topic", JOptionPane.ERROR_MESSAGE);
+                    appendLog(LogUtil.failed("[KAFKA] Topic 删除失败：" + error));
+                    setStatus("Topic 删除失败：" + targetTopic);
                 }
             }
         }.execute();

@@ -1063,6 +1063,7 @@ public class ScriptPanel extends AbsJPanl {
         IconJComboBox dbTypeInput = new IconJComboBox();
         dbTypeInput.addItem(DbType.POSTGRESQL_ITEM);
         dbTypeInput.addItem(DbType.MYSQL_ITEM);
+        dbTypeInput.addItem(DbType.TAOS_ITEM);
         dbTypeInput.setSelectedItem(DbType.getIconItem(script.getDbType() != null ? script.getDbType().getKey() : null));
         //项目
         FilterComboBox<ProjectItem> projectCombo = new FilterComboBox<>();

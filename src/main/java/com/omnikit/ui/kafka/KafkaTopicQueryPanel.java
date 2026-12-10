@@ -2,6 +2,7 @@ package com.omnikit.ui.kafka;
 
 import com.omnikit.components.ButtonFactory;
 import com.omnikit.components.ChildLayoutPanel;
+import com.omnikit.components.ComboWithButton;
 import com.omnikit.core.KafkaPushService;
 import com.omnikit.model.KafkaConnection;
 import com.omnikit.ui.UiConstants;
@@ -10,6 +11,8 @@ import java.awt.*;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import javax.swing.*;
@@ -48,9 +51,46 @@ public class KafkaTopicQueryPanel extends JPanel {
     private final Consumer<String> logConsumer;
     
     // ── UI 组件 ──
-    private JSpinner limitSpinner;
+    /**
+     * 查询条数：下拉可选 50/100/200/500，也可手动输入任意正整数
+     */
+    private JComboBox<String> limitCombo;
     
     private JComboBox<String> positionCombo;
+    
+    /**
+     * 不参照消费组判断消费状态的选项
+     */
+    private static final String NO_GROUP = "（不判断消费状态）";
+    
+    /**
+     * 消费组下拉：从集群拉取，选择后按该组已提交位点判断消息是否已消费
+     */
+    private JComboBox<String> groupCombo;
+    
+    /**
+     * 程序化刷新消费组下拉时抑制联动
+     */
+    private boolean suppressGroupEvents = false;
+    
+    /**
+     * 当前参照消费组对本次查询结果各分区的已提交位点
+     */
+    private Map<Integer, Long> consumedOffsets = Map.of();
+    
+    /**
+     * 本次查询是否参照了消费组（区分"未选择组"与"组无提交位点"）
+     */
+    private boolean consumeStatusEnabled = false;
+    
+    /**
+     * 本次查询结果对应的 Topic，用于异步结果过期判断
+     */
+    private String currentTopic;
+    
+    private record QueryResult(List<KafkaPushService.KafkaMessage> messages, Map<Integer, Long> committedOffsets,
+            String consumeStatusError) {
+    }
     
     private JButton queryBtn;
     
@@ -89,6 +129,9 @@ public class KafkaTopicQueryPanel extends JPanel {
      */
     public void clearResults() {
         allMessages = List.of();
+        consumedOffsets = Map.of();
+        consumeStatusEnabled = false;
+        currentTopic = null;
         tableModel.setRowCount(0);
         listBorder.setTitle("消息列表（双击列复制，Value / Headers 双击查看详情）");
         listScroll.repaint();
@@ -100,17 +143,34 @@ public class KafkaTopicQueryPanel extends JPanel {
         // 页签内容与页签线之间留出间距，避免操作组件紧贴页签线
         setBorder(new EmptyBorder(10, 12, 4, 12));
         
-        // ── 顶栏单行：查询条件 + Key / Value 筛选（Topic 取自外层顶部共用选择框） ──
-        limitSpinner = new JSpinner(new SpinnerNumberModel(20, 1, 1000, 10));
-        limitSpinner.setPreferredSize(new Dimension(64, 28));
+        // ── 顶栏单行：查询条件 + 消费组 + Key / Value 筛选（Topic 取自外层顶部共用选择框） ──
+        limitCombo = new JComboBox<>(new String[] {"50", "100", "200", "500"});
+        limitCombo.setEditable(true);
+        limitCombo.setSelectedItem("50");
+        limitCombo.setPreferredSize(new Dimension(72, 28));
+        limitCombo.setToolTipText("选择或输入查询条数（大于 0 的整数），回车生效");
+        // 回车或选择候选项后立即触发查询（可编辑下拉的 ActionEvent 在回车与选择时均会触发）
+        limitCombo.addActionListener(e -> queryTopicData());
         positionCombo = new JComboBox<>(new String[] {"最新", "最早"});
         positionCombo.setPreferredSize(new Dimension(64, 28));
         queryBtn = ButtonFactory.createPill("查询数据", UiConstants.COLOR_SUCCESS, UiConstants.COLOR_SUCCESS_LIGHT);
         queryBtn.addActionListener(e -> queryTopicData());
         
-        keyFilterField = new JTextField(12);
+        groupCombo = new JComboBox<>(new String[] {NO_GROUP});
+        groupCombo.setEditable(true);
+        groupCombo.setToolTipText("选择集群中的消费组，按该组已提交位点判断每条消息是否已消费；也可手动输入组名");
+        groupCombo.addActionListener(e -> {
+            if (!suppressGroupEvents) {
+                updateConsumeStatus();
+            }
+        });
+        // 下拉 + 刷新按钮组合为一个整体组件（与 Topic 选择使用同一组件）
+        ComboWithButton<String> groupSelector = new ComboWithButton<>(groupCombo, "刷新", "重新加载当前 Topic 的消费组", 200);
+        groupSelector.getButton().addActionListener(e -> refreshConsumerGroups(connectionSupplier.get()));
+        
+        keyFilterField = new JTextField(10);
         keyFilterField.setToolTipText("按 Key 包含关键字筛选（不区分大小写）");
-        valueFilterField = new JTextField(16);
+        valueFilterField = new JTextField(12);
         valueFilterField.setToolTipText("按 Value 包含关键字筛选（不区分大小写）");
         DocumentListener filterListener = new DocumentListener() {
             @Override
@@ -138,10 +198,12 @@ public class KafkaTopicQueryPanel extends JPanel {
         
         ChildLayoutPanel headerRow = new ChildLayoutPanel(new Insets(0, 4, 4, 4), ChildLayoutPanel.LayoutType.RIGHT);
         headerRow.add(new JLabel("查询："));
-        headerRow.add(limitSpinner);
+        headerRow.add(limitCombo);
         headerRow.add(new JLabel("条"));
         headerRow.add(positionCombo);
         headerRow.add(queryBtn);
+        headerRow.add(new JLabel("消费组："));
+        headerRow.add(groupSelector);
         headerRow.add(new JLabel("筛选 Key："));
         headerRow.add(keyFilterField);
         headerRow.add(new JLabel("Value："));
@@ -153,7 +215,7 @@ public class KafkaTopicQueryPanel extends JPanel {
         add(headerPanel, BorderLayout.NORTH);
         
         // ── 中部：消息表格 ──
-        tableModel = new DefaultTableModel(new Object[] {"Partition", "Offset", "Key", "Value", "Headers", "Timestamp"}, 0) {
+        tableModel = new DefaultTableModel(new Object[] {"Partition", "Offset", "Key", "Value", "Headers", "消费状态", "Timestamp"}, 0) {
             @Override
             public boolean isCellEditable(int row, int column) {
                 return false;
@@ -232,7 +294,7 @@ public class KafkaTopicQueryPanel extends JPanel {
         // Timestamp 列表头始终显示排序箭头：未按该列排序时显示升序箭头提示可点击
         TableCellRenderer defaultHeaderRenderer = messageTable.getTableHeader().getDefaultRenderer();
         Icon sortHintIcon = createSortHintIcon();
-        messageTable.getColumnModel().getColumn(5).setHeaderRenderer((table, value, isSelected, hasFocus, row, column) -> {
+        messageTable.getColumnModel().getColumn(6).setHeaderRenderer((table, value, isSelected, hasFocus, row, column) -> {
             Component comp = defaultHeaderRenderer.getTableCellRendererComponent(table, value, isSelected, hasFocus, row, column);
             int modelColumn = table.convertColumnIndexToModel(column);
             boolean sortedHere = false;
@@ -250,6 +312,25 @@ public class KafkaTopicQueryPanel extends JPanel {
                 label.setHorizontalTextPosition(SwingConstants.LEFT);
             }
             return comp;
+        });
+        // 消费状态列：已消费绿色 / 未消费橙色 / 未判断灰色
+        messageTable.getColumnModel().getColumn(5).setCellRenderer(new javax.swing.table.DefaultTableCellRenderer() {
+            @Override
+            public Component getTableCellRendererComponent(JTable table, Object value, boolean isSelected,
+                    boolean hasFocus, int row, int column) {
+                Component comp = super.getTableCellRendererComponent(table, value, isSelected, hasFocus, row, column);
+                if (!isSelected && comp instanceof JLabel label) {
+                    String text = value == null ? "" : value.toString();
+                    if ("已消费".equals(text)) {
+                        label.setForeground(UiConstants.COLOR_SUCCESS);
+                    } else if ("未消费".equals(text)) {
+                        label.setForeground(UiConstants.COLOR_WARNING);
+                    } else {
+                        label.setForeground(UiConstants.COLOR_NEUTRAL);
+                    }
+                }
+                return comp;
+            }
         });
         JScrollPane scroll = new JScrollPane(messageTable);
         // 表格标题动态携带当前查询的 Topic，突出显示本次结果来自哪个 Topic
@@ -296,13 +377,154 @@ public class KafkaTopicQueryPanel extends JPanel {
     }
     
     private void setColumnWidths() {
-        int[] widths = {80, 100, 160, 500, 220, 180};
+        int[] widths = {80, 100, 160, 500, 220, 90, 180};
         for (int i = 0; i < widths.length && i < messageTable.getColumnCount(); i++) {
             messageTable.getColumnModel().getColumn(i).setPreferredWidth(widths[i]);
         }
     }
     
+    /**
+     * 读取查询条数：下拉选中项或手动输入，需为大于 0 的整数（不设上限）。
+     * 非法输入时给出提示并返回 -1，不发起查询。
+     */
+    private int readLimit() {
+        Object editorValue = limitCombo.getEditor().getItem();
+        String text = editorValue != null ? editorValue.toString().trim() : "";
+        try {
+            int limit = Integer.parseInt(text);
+            if (limit > 0) {
+                // 用编辑器回填，避免 setSelectedItem 再次触发 ActionEvent 造成递归查询
+                limitCombo.getEditor().setItem(String.valueOf(limit));
+                return limit;
+            }
+        } catch (NumberFormatException ignored) {
+        }
+        String message = "查询条数请输入大于 0 的整数";
+        setStatus(message);
+        logConsumer.accept(LogUtil.warn("[KAFKA] " + message));
+        return -1;
+    }
+
+    /**
+     * 当前选择的参照消费组 ID；未选择（或手动输入为空）时返回 null
+     */
+    private String selectedGroupId() {
+        Object item = groupCombo.getEditor().getItem();
+        if (item == null) {
+            return null;
+        }
+        String group = item.toString().trim();
+        return group.isEmpty() || NO_GROUP.equals(group) ? null : group;
+    }
+
+    /**
+     * 从集群拉取消费组列表并填充下拉框（异步，失败时仅记日志，不打断查询）
+     */
+    public void refreshConsumerGroups(KafkaConnection conn) {
+        if (conn == null || conn.getId() == null) {
+            resetGroupCombo();
+            return;
+        }
+        String topic = topicSupplier.get();
+        if (topic == null || topic.isBlank()) {
+            resetGroupCombo();
+            return;
+        }
+        String previous = selectedGroupId();
+        new SwingWorker<List<String>, Void>() {
+            @Override
+            protected List<String> doInBackground() throws Exception {
+                return KafkaPushService.listConsumerGroupsForTopic(conn, topic);
+            }
+
+            @Override
+            protected void done() {
+                if (connectionSupplier.get() != conn || !Objects.equals(topic, topicSupplier.get())) {
+                    return;
+                }
+                try {
+                    List<String> groups = get();
+                    suppressGroupEvents = true;
+                    try {
+                        groupCombo.removeAllItems();
+                        groupCombo.addItem(NO_GROUP);
+                        groups.forEach(groupCombo::addItem);
+                        if (previous != null && groups.contains(previous)) {
+                            groupCombo.setSelectedItem(previous);
+                        } else {
+                            groupCombo.setSelectedItem(NO_GROUP);
+                            consumedOffsets = Map.of();
+                            consumeStatusEnabled = false;
+                            applyFilter();
+                        }
+                    } finally {
+                        suppressGroupEvents = false;
+                    }
+                } catch (Exception ex) {
+                    logConsumer.accept(LogUtil.warn("[KAFKA] 查询消费组失败：" + KafkaPushService.friendlyError(ex)));
+                }
+            }
+        }.execute();
+    }
+
+    private void resetGroupCombo() {
+        suppressGroupEvents = true;
+        try {
+            groupCombo.removeAllItems();
+            groupCombo.addItem(NO_GROUP);
+            groupCombo.setSelectedItem(NO_GROUP);
+        } finally {
+            suppressGroupEvents = false;
+        }
+        consumedOffsets = Map.of();
+        consumeStatusEnabled = false;
+    }
+
+    /**
+     * 仅重新拉取已提交位点并刷新消费状态列（消息不重新查询）
+     */
+    private void updateConsumeStatus() {
+        if (allMessages.isEmpty()) {
+            return;
+        }
+        KafkaConnection conn = connectionSupplier.get();
+        String groupId = selectedGroupId();
+        String topic = topicSupplier.get();
+        if (conn == null || groupId == null || topic == null || topic.isEmpty()) {
+            consumedOffsets = Map.of();
+            consumeStatusEnabled = groupId != null;
+            applyFilter();
+            return;
+        }
+        new SwingWorker<Map<Integer, Long>, Void>() {
+            @Override
+            protected Map<Integer, Long> doInBackground() throws Exception {
+                return KafkaPushService.getCommittedOffsets(conn, groupId, topic);
+            }
+
+            @Override
+            protected void done() {
+                if (connectionSupplier.get() != conn || !Objects.equals(groupId, selectedGroupId())
+                        || !Objects.equals(topic, topicSupplier.get())) {
+                    return;
+                }
+                try {
+                    consumedOffsets = get();
+                    consumeStatusEnabled = true;
+                    applyFilter();
+                } catch (Exception ex) {
+                    logConsumer.accept(LogUtil.warn("[KAFKA] 读取消费组 " + groupId + " 位点失败："
+                            + KafkaPushService.friendlyError(ex)));
+                }
+            }
+        }.execute();
+    }
+
     private void queryTopicData() {
+        // 上一次查询尚未结束时忽略重复触发（如回车与下拉选择事件叠加）
+        if (!queryBtn.isEnabled()) {
+            return;
+        }
         KafkaConnection conn = connectionSupplier.get();
         if (conn == null || conn.getId() == null) {
             logConsumer.accept(LogUtil.warn("[KAFKA] 请先在顶部选择 Kafka 连接"));
@@ -313,19 +535,34 @@ public class KafkaTopicQueryPanel extends JPanel {
             logConsumer.accept(LogUtil.warn("[KAFKA] 请在顶部选择或输入要查询的 Topic"));
             return;
         }
-        int limit = (Integer) limitSpinner.getValue();
+        int limit = readLimit();
+        if (limit < 0) {
+            return;
+        }
         boolean latest = positionCombo.getSelectedIndex() == 0;
+        String groupId = selectedGroupId();
         // 突出显示本次查询使用的 Topic：日志加粗 + 表格标题栏携带 Topic
-        logConsumer.accept(LogUtil.warn("[KAFKA] 查询 Topic 数据 → <b>" + topic + "</b>（" + (latest ? "最新" : "最早") + " " + limit + " 条）"));
+        logConsumer.accept(LogUtil.warn("[KAFKA] 查询 Topic 数据 → <b>" + topic + "</b>（" + (latest ? "最新" : "最早") + " " + limit + " 条"
+                + (groupId == null ? "" : "，消费组 " + groupId) + "）"));
         listBorder.setTitle("消息列表（双击列复制，Value / Headers 双击查看详情）— Topic: " + topic);
         listScroll.repaint();
         queryBtn.setEnabled(false);
         setStatus("正在查询 Topic 数据 ...");
         
-        new SwingWorker<List<KafkaPushService.KafkaMessage>, Void>() {
+        new SwingWorker<QueryResult, Void>() {
             @Override
-            protected List<KafkaPushService.KafkaMessage> doInBackground() throws Exception {
-                return KafkaPushService.queryTopicMessages(conn, topic, limit, latest);
+            protected QueryResult doInBackground() throws Exception {
+                List<KafkaPushService.KafkaMessage> messages = KafkaPushService.queryTopicMessages(conn, topic, limit, latest);
+                Map<Integer, Long> committed = Map.of();
+                String consumeError = null;
+                if (groupId != null) {
+                    try {
+                        committed = KafkaPushService.getCommittedOffsets(conn, groupId, topic);
+                    } catch (Exception ex) {
+                        consumeError = KafkaPushService.friendlyError(ex);
+                    }
+                }
+                return new QueryResult(messages, committed, consumeError);
             }
             
             @Override
@@ -338,10 +575,15 @@ public class KafkaTopicQueryPanel extends JPanel {
                     return;
                 }
                 try {
-                    List<KafkaPushService.KafkaMessage> messages = get();
-                    fillTable(messages);
-                    logConsumer.accept(LogUtil.success("[KAFKA] 查询完成，共 " + messages.size() + " 条消息 → Topic: <b>" + topic + "</b>"));
-                    setStatus("查询完成 → Topic: " + topic + "，共 " + messages.size() + " 条消息");
+                    QueryResult result = get();
+                    currentTopic = topic;
+                    consumeStatusEnabled = groupId != null;
+                    fillTable(result.messages(), result.committedOffsets());
+                    if (result.consumeStatusError() != null) {
+                        logConsumer.accept(LogUtil.warn("[KAFKA] 读取消费组 " + groupId + " 位点失败：" + result.consumeStatusError()));
+                    }
+                    logConsumer.accept(LogUtil.success("[KAFKA] 查询完成，共 " + result.messages().size() + " 条消息 → Topic: <b>" + topic + "</b>"));
+                    setStatus("查询完成 → Topic: " + topic + "，共 " + result.messages().size() + " 条消息");
                 } catch (Exception ex) {
                     logConsumer.accept(LogUtil.failed("[KAFKA] 查询失败：" + KafkaPushService.friendlyError(ex)));
                     setStatus("查询失败：" + ex.getMessage());
@@ -350,13 +592,14 @@ public class KafkaTopicQueryPanel extends JPanel {
         }.execute();
     }
     
-    private void fillTable(List<KafkaPushService.KafkaMessage> messages) {
+    private void fillTable(List<KafkaPushService.KafkaMessage> messages, Map<Integer, Long> committedOffsets) {
         allMessages = messages;
+        consumedOffsets = committedOffsets;
         applyFilter();
         // 点击查询后重置全部排序：默认按 Timestamp 降序（Timestamp 为定长格式化文本，字典序即时间序）
         TableRowSorter<DefaultTableModel> sorter = new TableRowSorter<>(tableModel);
         messageTable.setRowSorter(sorter);
-        sorter.setSortKeys(List.of(new RowSorter.SortKey(5, SortOrder.DESCENDING)));
+        sorter.setSortKeys(List.of(new RowSorter.SortKey(6, SortOrder.DESCENDING)));
         sorter.sort();
     }
     
@@ -374,7 +617,7 @@ public class KafkaTopicQueryPanel extends JPanel {
             if (keyOk && valueOk) {
                 tableModel.addRow(
                         new Object[] {message.partition(), message.offset(), message.key(), message.value(), formatHeaders(message.headers()),
-                                TIME_FORMAT.format(new Date(message.timestamp()))});
+                                consumeStatus(message), TIME_FORMAT.format(new Date(message.timestamp()))});
                 shown++;
             }
         }
@@ -385,6 +628,18 @@ public class KafkaTopicQueryPanel extends JPanel {
         }
     }
     
+    /**
+     * 消费状态：已提交位点大于消息 offset 视为该消费组已消费。
+     * committed offset 表示下一条待消费位置，因此 offset < committed 即已消费。
+     */
+    private String consumeStatus(KafkaPushService.KafkaMessage message) {
+        if (!consumeStatusEnabled) {
+            return "—";
+        }
+        Long committed = consumedOffsets.get(message.partition());
+        return committed != null && message.offset() < committed ? "已消费" : "未消费";
+    }
+
     private void setStatus(String message) {
         statusLabel.setText(message);
     }

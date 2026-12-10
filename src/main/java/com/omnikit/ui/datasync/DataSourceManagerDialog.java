@@ -134,6 +134,7 @@ public class DataSourceManagerDialog extends FullscreenJDialog {
         editDbTypeCombo = new IconJComboBox();
         editDbTypeCombo.addItem(DbType.POSTGRESQL_ITEM);
         editDbTypeCombo.addItem(DbType.MYSQL_ITEM);
+        editDbTypeCombo.addItem(DbType.TAOS_ITEM);
         editDbTypeCombo.setPreferredSize(new Dimension(200, 26));
         editHostField = new JTextField("localhost", 20);
         editPortField = new JTextField("5432", 8);
@@ -361,7 +362,7 @@ public class DataSourceManagerDialog extends FullscreenJDialog {
         editingOriginalName = ds.getSourceName();
         editNameField.setText(ds.getSourceName());
         DbType dbType = ds.getDbTypeEnum();
-        editDbTypeCombo.setSelectedItem(dbType == DbType.POSTGRESQL ? DbType.POSTGRESQL_ITEM : DbType.MYSQL_ITEM);
+        editDbTypeCombo.setSelectedItem(DbType.getIconItem(dbType != null ? dbType.getKey() : null));
         editHostField.setText(ds.getHost());
         editPortField.setText(ds.getPort());
         editDbNameField.setText(ds.getDbName());

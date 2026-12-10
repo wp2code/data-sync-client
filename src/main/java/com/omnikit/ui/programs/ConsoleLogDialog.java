@@ -3,6 +3,7 @@ package com.omnikit.ui.programs;
 import com.omnikit.components.ButtonFactory;
 import com.omnikit.components.FullscreenJDialog;
 import com.omnikit.ui.UiConstants;
+import com.omnikit.util.ConsoleLogStyler;
 import java.awt.*;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
@@ -286,13 +287,13 @@ public class ConsoleLogDialog extends FullscreenJDialog {
         if (tab == null) {
             return;
         }
-        // 取消自动滚动或非当前页签时只追加不跟随：JTextArea 追加文本会把 caret 带到末尾并带动视口滚到底，需还原滚动位置
+        // 取消自动滚动或非当前页签时只追加不跟随：JTextPane 追加文本会把 caret 带到末尾并带动视口滚到底，需还原滚动位置
         boolean follow = autoScrollBox.isSelected() && logTabs.getSelectedComponent() == tab.scrollPane;
         tab.append(text, follow);
     }
     
     private LogTab createTab() {
-        JTextArea area = new JTextArea();
+        JTextPane area = new JTextPane();
         // caret 会在追加文本时跟随光标把视口拉到底部，这里的实现按「自动滚动」开关决定是否跟随
         area.setCaret(new LogCaret());
         area.setFont(UiConstants.FONT_MONO_12);
@@ -300,10 +301,9 @@ public class ConsoleLogDialog extends FullscreenJDialog {
         area.setForeground(UiConstants.COLOR_LOG_FG);
         area.setCaretColor(UiConstants.COLOR_LOG_FG);
         area.setEditable(false);
-        area.setLineWrap(true);
-        area.setWrapStyleWord(true);
         area.setBorder(new EmptyBorder(8, 8, 8, 8));
         area.setToolTipText("双击日志区域切换全屏，再次双击还原");
+        ConsoleLogStyler.installLinkHandler(area);
         JScrollPane scroll = new JScrollPane(area);
         scroll.setVerticalScrollBarPolicy(JScrollPane.VERTICAL_SCROLLBAR_AS_NEEDED);
         // 与控制台一致：双击日志内容（含下方空白区域）切换全屏
@@ -334,7 +334,7 @@ public class ConsoleLogDialog extends FullscreenJDialog {
     /**
      * 日志右键菜单：复制选中、一键复制全部、清空日志；与主控制台右键菜单保持相同的操作语义。 绑定到文本区与视口，日志较少时在下方空白处右键也能弹出
      */
-    private void attachLogPopupMenu(Component comp, JTextArea area) {
+    private void attachLogPopupMenu(Component comp, JTextPane area) {
         comp.addMouseListener(new MouseAdapter() {
             
             @Override
@@ -425,7 +425,7 @@ public class ConsoleLogDialog extends FullscreenJDialog {
     /**
      * 一键复制全部日志：复制当前页签（或右键所在页签）的全部内容并提示结果
      */
-    private void copyAll(JTextArea area) {
+    private void copyAll(JTextPane area) {
         if (area == null || area.getText().isEmpty()) {
             JOptionPane.showMessageDialog(this, "暂无日志内容", "提示", JOptionPane.INFORMATION_MESSAGE);
             return;
@@ -439,7 +439,7 @@ public class ConsoleLogDialog extends FullscreenJDialog {
     /**
      * 当前选中页签的文本区（无页签返回 null）
      */
-    private JTextArea currentArea() {
+    private JTextPane currentArea() {
         LogTab tab = tabs.get(keyOf(currentProgramId()));
         return tab == null ? null : tab.area;
     }
@@ -493,17 +493,17 @@ public class ConsoleLogDialog extends FullscreenJDialog {
      */
     private static final class LogTab {
         
-        private final JTextArea area;
+        private final JTextPane area;
         
         private final JScrollPane scrollPane;
         
-        private LogTab(JTextArea area, JScrollPane scrollPane) {
+        private LogTab(JTextPane area, JScrollPane scrollPane) {
             this.area = area;
             this.scrollPane = scrollPane;
         }
         
         private void setContent(String content) {
-            area.setText(content == null ? "" : content);
+            ConsoleLogStyler.setText(area, content == null ? "" : content);
         }
         
         /**
@@ -511,7 +511,7 @@ public class ConsoleLogDialog extends FullscreenJDialog {
          */
         private void append(String text, boolean follow) {
             if (follow) {
-                area.append(text);
+                ConsoleLogStyler.appendText(area, text);
                 scrollToEnd();
                 return;
             }
@@ -519,7 +519,7 @@ public class ConsoleLogDialog extends FullscreenJDialog {
             int scrollValue = bar.getValue();
             int selStart = area.getSelectionStart();
             int selEnd = area.getSelectionEnd();
-            area.append(text);
+            ConsoleLogStyler.appendText(area, text);
             // 追加时 caret 跟到文档末尾会带动视口跳到底部，这里按追加前的位置还原
             area.select(selStart, selEnd);
             bar.setValue(scrollValue);

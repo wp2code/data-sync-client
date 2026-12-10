@@ -2,7 +2,6 @@ package com.omnikit.ui.kafka;
 
 import com.omnikit.components.ButtonFactory;
 import com.omnikit.components.ChildLayoutPanel;
-import com.omnikit.components.CustomTextField;
 import com.omnikit.components.FullscreenJDialog;
 import com.omnikit.components.OptionJPanel;
 import com.omnikit.core.KafkaPushService;
@@ -40,7 +39,7 @@ import javax.swing.border.EmptyBorder;
 import javax.swing.border.TitledBorder;
 
 /**
- * Kafka 连接管理对话框 — 左右布局：左侧为连接列表（卡片式），右侧为连接编辑表单、 附加参数、当前连接的 Topic 管理（增删）与连接测试
+ * Kafka 连接管理对话框 — 左右布局：左侧为连接列表（卡片式），右侧为连接编辑表单、 附加参数、当前连接的 Topic 列表与连接测试
  */
 public class KafkaConnectionDialog extends FullscreenJDialog {
     
@@ -61,16 +60,10 @@ public class KafkaConnectionDialog extends FullscreenJDialog {
     
     private final JTextField remarkField;
     
-    // ── Topic 管理 ──
+    // ── Topic 列表 ──
     private final DefaultListModel<String> topicListModel = new DefaultListModel<>();
     
     private final JList<String> topicList;
-    
-    private final JTextField topicInputField;
-    
-    private final JButton addTopicBtn;
-    
-    private final JButton deleteTopicBtn;
     
     /**
      * 删除连接按钮：仅在左侧列表选中连接时可见
@@ -149,24 +142,13 @@ public class KafkaConnectionDialog extends FullscreenJDialog {
         gbc.fill = GridBagConstraints.BOTH;
         formPanel.add(Box.createVerticalGlue(), gbc);
         
-        // ── Topic 管理（当前选中连接） ──
+        // ── Topic 列表（当前选中连接，只读展示） ──
         JPanel topicPanel = new JPanel(new BorderLayout(5, 5));
-        topicPanel.setBorder(BorderFactory.createCompoundBorder(new TitledBorder("Topic 管理（当前连接）"), new EmptyBorder(6, 8, 8, 8)));
+        topicPanel.setBorder(BorderFactory.createCompoundBorder(new TitledBorder("Topic 列表（当前连接）"), new EmptyBorder(6, 8, 8, 8)));
         topicList = new JList<>(topicListModel);
         topicList.setFont(UiConstants.FONT_MONO_12);
         JScrollPane topicScroll = new JScrollPane(topicList);
         topicPanel.add(topicScroll, BorderLayout.CENTER);
-        
-        JPanel topicEditPanel = new JPanel(new BorderLayout(5, 0));
-        topicInputField = new CustomTextField("输入 Topic 名称，如 order-data-sync");
-        addTopicBtn = ButtonFactory.createSuccess("添加");
-        deleteTopicBtn = ButtonFactory.createDestructive("删除选中");
-        topicEditPanel.add(topicInputField, BorderLayout.CENTER);
-        JPanel topicBtnPanel = new JPanel(new FlowLayout(FlowLayout.RIGHT, 5, 0));
-        topicBtnPanel.add(deleteTopicBtn);
-        topicBtnPanel.add(addTopicBtn);
-        topicEditPanel.add(topicBtnPanel, BorderLayout.EAST);
-        topicPanel.add(topicEditPanel, BorderLayout.SOUTH);
         
         // ── 右侧底部：操作按钮 ──
         statusLabel = new JLabel(" ");
@@ -185,7 +167,7 @@ public class KafkaConnectionDialog extends FullscreenJDialog {
         bottomPanel.add(btnPanel, BorderLayout.SOUTH);
         bottomPanel.add(statusLabel, BorderLayout.NORTH);
         
-        // ── 右侧整体：表单（上）+ Topic 管理（下）──
+        // ── 右侧整体：表单（上）+ Topic 列表（下）──
         JSplitPane rightSplit = new JSplitPane(JSplitPane.VERTICAL_SPLIT, formPanel, topicPanel);
         rightSplit.setResizeWeight(0.6);
         rightSplit.setDividerSize(6);
@@ -205,8 +187,6 @@ public class KafkaConnectionDialog extends FullscreenJDialog {
         saveBtn.addActionListener(e -> saveCurrent());
         deleteBtn.addActionListener(e -> deleteCurrent());
         testBtn.addActionListener(e -> testConnection());
-        addTopicBtn.addActionListener(e -> addTopic());
-        deleteTopicBtn.addActionListener(e -> deleteTopic());
         
         refreshList();
     }
@@ -293,11 +273,11 @@ public class KafkaConnectionDialog extends FullscreenJDialog {
         extraConfigArea.setText("");
         remarkField.setText("");
         topicListModel.clear();
-        setStatus("请填写新连接信息并保存（Topic 需先保存连接后再管理）");
+        setStatus("请填写新连接信息并保存");
         nameField.requestFocusInWindow();
     }
     
-    // ────────── Topic 管理 ──────────
+    // ────────── Topic 列表 ──────────
     
     private void refreshTopics() {
         topicListModel.clear();
@@ -307,43 +287,6 @@ public class KafkaConnectionDialog extends FullscreenJDialog {
         for (KafkaTopic topic : ConfigUtil.loadKafkaTopics(selectedConnection.getId())) {
             topicListModel.addElement(topic.getTopicName());
         }
-    }
-    
-    private void addTopic() {
-        if (selectedConnection == null || selectedConnection.getId() == null) {
-            setStatus("请先保存连接，再管理 Topic");
-            return;
-        }
-        String topicName = topicInputField.getText().trim();
-        if (topicName.isEmpty()) {
-            setStatus("请输入 Topic 名称");
-            return;
-        }
-        if (ConfigUtil.saveKafkaTopic(selectedConnection.getId(), topicName, null)) {
-            setStatus("Topic 添加成功：" + topicName);
-        } else {
-            setStatus("Topic 添加失败（可能已存在）：" + topicName);
-        }
-        topicInputField.setText("");
-        refreshTopics();
-    }
-    
-    private void deleteTopic() {
-        String topicName = topicList.getSelectedValue();
-        if (topicName == null) {
-            setStatus("请先在 Topic 列表中选中要删除的 Topic");
-            return;
-        }
-        if (selectedConnection == null || selectedConnection.getId() == null) {
-            return;
-        }
-        Long topicId = ConfigUtil.findKafkaTopicId(selectedConnection.getId(), topicName);
-        if (topicId != null && ConfigUtil.deleteKafkaTopic(topicId)) {
-            setStatus("Topic 删除成功：" + topicName);
-        } else {
-            setStatus("Topic 删除失败：" + topicName);
-        }
-        refreshTopics();
     }
     
     // ────────── 保存 / 删除 / 测试 ──────────
@@ -418,7 +361,11 @@ public class KafkaConnectionDialog extends FullscreenJDialog {
         target.setBootstrapServers(servers);
         String extra = extraConfigArea.getText().trim();
         target.setExtraConfig(extra.isEmpty() ? null : extra);
+        // 已保存的连接：测试成功时以集群最新 Topic 列表为准同步本地记录
+        final KafkaConnection savedConn = selectedConnection != null && selectedConnection.getId() != null ? selectedConnection : null;
         
+        // 先清空列表，测试成功后统一填入最新 Topic
+        topicListModel.clear();
         setStatus("正在连接 " + servers + " ...");
         new SwingWorker<List<String>, Void>() {
             @Override
@@ -429,21 +376,25 @@ public class KafkaConnectionDialog extends FullscreenJDialog {
             @Override
             protected void done() {
                 try {
-                    List<String> topics = get();
-                    int added = 0;
-                    // 连接成功后自动获取集群已有 Topic，合并进当前连接的 Topic 配置
-                    if (selectedConnection != null && selectedConnection.getId() != null) {
-                        for (String topicName : topics) {
-                            if (ConfigUtil.saveKafkaTopic(selectedConnection.getId(), topicName, null)) {
-                                added++;
-                            }
-                        }
-                        if (added > 0) {
+                    List<String> topics = get().stream().sorted().toList();
+                    // 无论是否已保存连接，测试成功都列出集群最新 Topic
+                    if (savedConn != null) {
+                        int[] delta = ConfigUtil.syncKafkaTopics(savedConn.getId(), topics);
+                        if (selectedConnection == savedConn) {
                             refreshTopics();
                         }
+                        setStatus("连接成功，集群共有 " + topics.size() + " 个 Topic，本地列表已同步（新增 "
+                                + delta[0] + "，移除 " + delta[1] + "）");
+                    } else {
+                        // 新增连接尚未保存：仅临时列出，不写入本地记录
+                        if (selectedConnection == null || selectedConnection.getId() == null) {
+                            topics.forEach(topicListModel::addElement);
+                        }
+                        setStatus("连接成功，集群共有 " + topics.size() + " 个 Topic（连接保存后可同步到本地）");
                     }
-                    setStatus("连接成功，集群共有 " + topics.size() + " 个 Topic，新增保存 " + added + " 个");
                 } catch (Exception ex) {
+                    // 测试失败时恢复已保存连接的 Topic 列表
+                    refreshTopics();
                     setStatus("连接失败：" + KafkaPushService.friendlyError(ex));
                 }
             }
