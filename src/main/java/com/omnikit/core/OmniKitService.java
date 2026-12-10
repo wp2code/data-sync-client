@@ -2,6 +2,7 @@ package com.omnikit.core;
 
 import com.omnikit.model.ConnectionWrapper;
 import com.omnikit.model.DataSource;
+import com.omnikit.model.DbType;
 import com.omnikit.util.LogUtil;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -81,9 +82,11 @@ public class OmniKitService {
             // ── 2. 清空目标表（可选）──
             if (truncateBeforeSync) {
                 String tgtQualifiedTable = qualifiedTableName(target, tableName);
-                log.accept("[INFO] 正在清空目标表: TRUNCATE TABLE " + tgtQualifiedTable);
+                // TDengine 不支持 TRUNCATE TABLE，清空表数据用 DELETE FROM（不带 WHERE 即删除全部）
+                String clearSql = (target.getDbTypeEnum() == DbType.TAOS ? "DELETE FROM " : "TRUNCATE TABLE ") + tgtQualifiedTable;
+                log.accept("[INFO] 正在清空目标表: " + clearSql);
                 try (Statement truncateStmt = tgtConn.createStatement()) {
-                    truncateStmt.executeUpdate("TRUNCATE TABLE " + tgtQualifiedTable);
+                    truncateStmt.executeUpdate(clearSql);
                 }
                 log.accept("[INFO] 目标表已清空");
             }
@@ -118,7 +121,13 @@ public class OmniKitService {
             
             while (rs.next()) {
                 for (int i = 0; i < columnCount; i++) {
-                    tgtPstmt.setObject(i + 1, rs.getObject(i + 1));
+                    Object value = rs.getObject(i + 1);
+                    if (value == null) {
+                        // TDengine 驱动的 setObject 不接受 null（内部调用 getClass()），需用 setNull
+                        tgtPstmt.setNull(i + 1, meta.getColumnType(i + 1));
+                    } else {
+                        tgtPstmt.setObject(i + 1, value);
+                    }
                 }
                 tgtPstmt.addBatch();
                 batchCount++;
@@ -204,6 +213,12 @@ public class OmniKitService {
             placeholders.append("?");
         }
         String baseSql = "INSERT INTO " + qualifiedTable + " (" + cols + ") VALUES (" + placeholders + ")";
+        
+        // TDengine: 不支持 ON DUPLICATE KEY UPDATE / ON CONFLICT，
+        // 时间戳重复写入按建库 UPDATE 参数处理，此处仅生成纯 INSERT（单表批量）
+        if (ds.getDbTypeEnum() == DbType.TAOS) {
+            return baseSql;
+        }
         
         String updateSet = buildUpdateSet(columns, dbType, ds.isPostgresql());
         if (ds.isPostgresql()) {

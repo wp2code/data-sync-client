@@ -104,8 +104,12 @@ public class DataSource {
             return url;
         }
         if (dbType == DbType.TAOS) {
-            // TDengine WebSocket 连接（taosAdapter，默认端口 6041）
-            return String.format("jdbc:TAOS-WS://%s:%s/%s", host, port, dbName);
+            // TDengine WebSocket 连接（taosAdapter，默认端口 6041）；数据库可选，留空时连接到服务器
+            String url = String.format("jdbc:TAOS-WS://%s:%s/", host, port);
+            if (dbName != null && !dbName.isBlank()) {
+                url += dbName;
+            }
+            return url + "?varcharAsString=true";
         }
         // 默认 MySQL
         return String.format("jdbc:mysql://%s:%s/%s?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Shanghai", host, port, dbName);
@@ -129,7 +133,9 @@ public class DataSource {
      * 参数校验 —— 所有必填字段不得为空
      */
     public boolean isValid() {
-        return dbType != null && host != null && !host.isBlank() && port != null && !port.isBlank() && dbName != null && !dbName.isBlank()
+        // TDengine 允许不指定数据库（连接后可再选库/USE），其余类型仍要求填写数据库名
+        boolean dbNameOk = dbType == DbType.TAOS || (dbName != null && !dbName.isBlank());
+        return dbType != null && host != null && !host.isBlank() && port != null && !port.isBlank() && dbNameOk
                 && username != null && !username.isBlank();
     }
     

@@ -57,6 +57,9 @@ public class ProgramContainerPanel extends AbsJPanl {
     
     private static final Logger logger = LoggerFactory.getLogger(ProgramContainerPanel.class);
     
+    /** 运行状态文字：纯绿，避免偏青的薄荷绿 */
+    private static final Color COLOR_RUNNING_TEXT = new Color(0x86EFAC);
+    
     public static final String NAME = "container";
     
     /**
@@ -1650,7 +1653,7 @@ public class ProgramContainerPanel extends AbsJPanl {
             }
             if (PROCESS_SERVICE.isRunning(config.getId())) {
                 stateLabel.setText("● 运行中");
-                stateLabel.setForeground(UiConstants.COLOR_SUCCESS_LIGHT);
+                stateLabel.setForeground(COLOR_RUNNING_TEXT);
                 stateLabel.setToolTipText(null);
             } else if (isExternallyRunning(config)) {
                 stateLabel.setText("● 接管运行");
@@ -2396,7 +2399,7 @@ public class ProgramContainerPanel extends AbsJPanl {
             String url = PROCESS_SERVICE.getHttpServerUrl(selectedConfig.getId());
             // 内置 HTTP 服务无 PID，展示访问地址更有意义
             statusLabel.setText(url != null ? "运行中 " + url : "运行中 PID=" + PROCESS_SERVICE.getPid(selectedConfig.getId()));
-            statusLabel.setForeground(UiConstants.COLOR_SUCCESS_LIGHT);
+            statusLabel.setForeground(COLOR_RUNNING_TEXT);
         } else if (externalRunning) {
             statusLabel.setText("运行中 PID=" + selectedConfig.getLastPid() + "（接管）");
             statusLabel.setForeground(UiConstants.COLOR_PENDING);

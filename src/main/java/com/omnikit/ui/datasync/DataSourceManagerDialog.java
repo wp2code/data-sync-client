@@ -55,6 +55,8 @@ public class DataSourceManagerDialog extends FullscreenJDialog {
     
     private final JTextField editDbNameField;
     
+    private final JLabel editDbNameLabel;
+    
     private final JLabel editSchemaLabel;
     
     private final JTextField editSchemaField;
@@ -144,6 +146,8 @@ public class DataSourceManagerDialog extends FullscreenJDialog {
         editPassField = new JPasswordField(20);
         
         editSchemaLabel = new JLabel("        模式：");
+        editDbNameLabel = new JLabel("  数据库名：");
+        editDbNameLabel.setBorder(new EmptyBorder(0, 0, 0, 0));
         
         editDbTypeCombo.addActionListener(e -> {
             IconItem item = editDbTypeCombo.getSelectedItem();
@@ -151,6 +155,8 @@ public class DataSourceManagerDialog extends FullscreenJDialog {
                 final String type = item.text();
                 DbType dbType = DbType.fromString(type);
                 editPortField.setText(String.valueOf(dbType.getDefaultPort()));
+                // TDengine 允许不指定数据库，标注为可选
+                editDbNameLabel.setText(dbType == DbType.TAOS ? "  数据库名(可选)：" : "  数据库名：");
                 // 仅在选中 PostgreSQL 时显示 Schema 行
                 boolean isPg = dbType == DbType.POSTGRESQL;
                 editSchemaLabel.setVisible(isPg);
@@ -163,7 +169,20 @@ public class DataSourceManagerDialog extends FullscreenJDialog {
         addFormRow(formPanel, gbc, row++, "数据库类型：", editDbTypeCombo);
         addFormRow(formPanel, gbc, row++, "  主机地址：", editHostField);
         addFormRow(formPanel, gbc, row++, "  端　　口：", editPortField);
-        addFormRow(formPanel, gbc, row++, "  数据库名：", editDbNameField);
+        // 数据库名行：手动添加以便根据数据库类型切换必填/可选标注
+        {
+            gbc.gridy = row++;
+            gbc.gridx = 0;
+            gbc.weightx = 0.12;
+            gbc.ipady = 4;
+            gbc.anchor = GridBagConstraints.EAST;
+            formPanel.add(editDbNameLabel, gbc);
+            gbc.gridx = 1;
+            gbc.weightx = 0.88;
+            gbc.anchor = GridBagConstraints.WEST;
+            formPanel.add(editDbNameField, gbc);
+            gbc.ipady = 0;
+        }
         // Schema 行：手动添加以便单独控制 label/field 可见性
         {
             gbc.gridy = row++;
@@ -363,6 +382,7 @@ public class DataSourceManagerDialog extends FullscreenJDialog {
         editNameField.setText(ds.getSourceName());
         DbType dbType = ds.getDbTypeEnum();
         editDbTypeCombo.setSelectedItem(DbType.getIconItem(dbType != null ? dbType.getKey() : null));
+        editDbNameLabel.setText(dbType == DbType.TAOS ? "  数据库名(可选)：" : "  数据库名：");
         editHostField.setText(ds.getHost());
         editPortField.setText(ds.getPort());
         editDbNameField.setText(ds.getDbName());
@@ -385,6 +405,7 @@ public class DataSourceManagerDialog extends FullscreenJDialog {
         selectedDataSource = null;
         editNameField.setText("");
         editDbTypeCombo.setSelectedIndex(0);
+        editDbNameLabel.setText("  数据库名：");
         editHostField.setText("localhost");
         editPortField.setText("5432");
         editDbNameField.setText("");

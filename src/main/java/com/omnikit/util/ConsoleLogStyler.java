@@ -53,28 +53,34 @@ public final class ConsoleLogStyler {
     /** URL 末尾常见标点，命中时剔除避免把句号、右括号等算进链接 */
     private static final String URL_TRAILING_PUNCTUATION = ".,;:!?)]}》，。；！？」』）】";
 
-    /** 标准 ANSI 前景色 30-37，适配暗色背景的亮色版本 */
+    /** 日志中的成功/绿色统一用偏纯绿，避免偏青的薄荷绿 */
+    private static final Color SUCCESS_TEXT = new Color(0x86EFAC);
+
+    /** 日志超链接用明确的蓝色（非青色），暗色背景下保持清晰 */
+    private static final Color LINK_TEXT = new Color(0x60A5FA);
+
+    /** 标准 ANSI 前景色 30-37，适配暗色背景的亮色版本（蓝/青位统一为中性灰） */
     private static final Color[] ANSI_FG = {
-            new Color(0x6B7280), new Color(0xF87171), new Color(0x6EE7B7), new Color(0xFBBF24),
-            new Color(0x93C5FD), new Color(0xF0ABFC), new Color(0x67E8F9), new Color(0xE5E7EB)
+            new Color(0x6B7280), new Color(0xF87171), SUCCESS_TEXT, new Color(0xFBBF24),
+            new Color(0xD1D5DB), new Color(0xF0ABFC), new Color(0xD1D5DB), new Color(0xE5E7EB)
     };
 
-    /** 亮色 ANSI 前景色 90-97 */
+    /** 亮色 ANSI 前景色 90-97（蓝/青位统一为浅灰） */
     private static final Color[] ANSI_BRIGHT_FG = {
-            new Color(0x9CA3AF), new Color(0xFCA5A5), new Color(0xA7F3D0), new Color(0xFDE68A),
-            new Color(0xBFDBFE), new Color(0xF5D0FE), new Color(0xA5F3FC), Color.WHITE
+            new Color(0x9CA3AF), new Color(0xFCA5A5), new Color(0xBBF7D0), new Color(0xFDE68A),
+            new Color(0xF3F4F6), new Color(0xF5D0FE), new Color(0xF3F4F6), Color.WHITE
     };
 
-    /** 标准 ANSI 背景色 40-47 */
+    /** 标准 ANSI 背景色 40-47（蓝/青位统一为深灰） */
     private static final Color[] ANSI_BG = {
             new Color(0x2A2A2A), new Color(0x4C1D1D), new Color(0x14352A), new Color(0x4A3A12),
-            new Color(0x1E3A5F), new Color(0x4A1D4A), new Color(0x123E45), new Color(0x3F3F46)
+            new Color(0x374151), new Color(0x4A1D4A), new Color(0x374151), new Color(0x3F3F46)
     };
 
-    /** 亮色 ANSI 背景色 100-107 */
+    /** 亮色 ANSI 背景色 100-107（蓝/青位统一为中灰） */
     private static final Color[] ANSI_BRIGHT_BG = {
             new Color(0x3F3F46), new Color(0x7F1D1D), new Color(0x14532D), new Color(0x713F12),
-            new Color(0x1E40AF), new Color(0x701A75), new Color(0x164E63), new Color(0x52525B)
+            new Color(0x4B5563), new Color(0x701A75), new Color(0x4B5563), new Color(0x52525B)
     };
 
     private ConsoleLogStyler() {
@@ -242,15 +248,14 @@ public final class ConsoleLogStyler {
      */
     private static void appendPlainSegments(List<Segment> segments, String plain,
             SimpleAttributeSet baseAttrs, int visibleOffset, List<LinkRange> links) {
-        int segmentStart = visibleOffset;
         int segmentEnd = visibleOffset + plain.length();
         int cursor = 0;
         for (LinkRange link : links) {
-            if (link.end <= segmentStart || link.start >= segmentEnd) {
+            if (link.end <= visibleOffset || link.start >= segmentEnd) {
                 continue;
             }
-            int localStart = Math.max(link.start, segmentStart) - segmentStart;
-            int localEnd = Math.min(link.end, segmentEnd) - segmentStart;
+            int localStart = Math.max(link.start, visibleOffset) - visibleOffset;
+            int localEnd = Math.min(link.end, segmentEnd) - visibleOffset;
             if (localStart > cursor) {
                 segments.add(new Segment(plain.substring(cursor, localStart), new SimpleAttributeSet(baseAttrs)));
             }
@@ -263,11 +268,11 @@ public final class ConsoleLogStyler {
     }
     
     /**
-     * 链接样式：沿用当前字体/背景，仅覆盖前景色、加下划线并写入点击所需的 URL 属性
+     * 链接样式：蓝色加下划线，并写入点击所需的 URL 属性
      */
     private static SimpleAttributeSet linkAttrs(SimpleAttributeSet baseAttrs, String url) {
         SimpleAttributeSet attrs = new SimpleAttributeSet(baseAttrs);
-        StyleConstants.setForeground(attrs, UiConstants.COLOR_PRIMARY_LIGHT);
+        StyleConstants.setForeground(attrs, LINK_TEXT);
         StyleConstants.setUnderline(attrs, true);
         attrs.addAttribute(LINK_ATTRIBUTE, url);
         return attrs;
@@ -354,9 +359,9 @@ public final class ConsoleLogStyler {
             return switch (matcher.group(1).toUpperCase(Locale.ROOT)) {
                 case "ERROR", "FATAL", "失败", "错误" -> UiConstants.COLOR_DANGER_LIGHT;
                 case "WARN", "WARNING", "警告" -> UiConstants.COLOR_WARNING;
-                case "SUCCESS", "成功" -> UiConstants.COLOR_SUCCESS_LIGHT;
+                case "SUCCESS", "成功" -> SUCCESS_TEXT;
                 case "DEBUG", "TRACE" -> UiConstants.COLOR_NEUTRAL_LIGHT;
-                case "INFO" -> UiConstants.COLOR_PRIMARY_LIGHT;
+                case "INFO" -> UiConstants.COLOR_LOG_FG;
                 default -> UiConstants.COLOR_LOG_FG;
             };
         }

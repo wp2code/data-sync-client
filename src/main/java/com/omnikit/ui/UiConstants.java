@@ -38,6 +38,12 @@ public final class UiConstants {
     
     public static final String PLACEHOLDER_SELECT_SCHEMA = "（请先选择 Schema）";
     
+    public static final String PLACEHOLDER_SELECT_STABLE = "（请选择超级表）";
+    
+    public static final String PLACEHOLDER_STABLE_FIRST = "（请先选择超级表）";
+    
+    public static final String PLACEHOLDER_NO_STABLES = "（无超级表）";
+    
     public static final String PLACEHOLDER_QUERYING = "（查询中…）";
     
     public static final String PLACEHOLDER_NO_TABLES = "（无表）";

@@ -80,6 +80,12 @@ public class DataSyncPanel extends AbsJPanl {
     
     private JPanel tgtSchemaPanel;
     
+    private JLabel srcSchemaLabel;
+    
+    private JLabel tgtSchemaLabel;
+    
+    private JLabel srcTableLabel;
+    
     // ────────── 当前连接 ──────────
     private volatile ConnectionWrapper srcConn;
     
@@ -168,7 +174,7 @@ public class DataSyncPanel extends AbsJPanl {
         dbCombo.setEnabled(false);
         dbRow.add(dbCombo, BorderLayout.CENTER);
         
-        // ── Schema 选择行（单选）──
+        // ── Schema / 超级表 选择行（单选）──
         JPanel schemaRow = new JPanel(new BorderLayout(5, 0));
         JLabel schemaLabel = new JLabel("模式:", SwingConstants.RIGHT);
         schemaLabel.setFont(UiConstants.FONT_MONO_12);
@@ -201,10 +207,10 @@ public class DataSyncPanel extends AbsJPanl {
             selectRow.add(selectAllTablesBtn);
             // ── 表选择行（复选框多选）──
             tableRow = new JPanel(new BorderLayout(5, 0));
-            JLabel tableLabel = new JLabel("表:", SwingConstants.RIGHT);
-            tableLabel.setFont(UiConstants.FONT_MONO_12);
-            tableLabel.setPreferredSize(labelDim);
-            tableRow.add(tableLabel, BorderLayout.WEST);
+            srcTableLabel = new JLabel("表:", SwingConstants.RIGHT);
+            srcTableLabel.setFont(UiConstants.FONT_MONO_12);
+            srcTableLabel.setPreferredSize(labelDim);
+            tableRow.add(srcTableLabel, BorderLayout.WEST);
             // 使用 JPanel + JCheckBox 实现复选框多选
             tableCheckPanel = new JPanel();
             tableCheckPanel.setLayout(new BoxLayout(tableCheckPanel, BoxLayout.Y_AXIS));
@@ -320,6 +326,7 @@ public class DataSyncPanel extends AbsJPanl {
             srcSyncSchemaCombo = schemaCombo;
             srcSyncTablePanel = tableCheckPanel;
             srcSchemaPanel = schemaRow;
+            srcSchemaLabel = schemaLabel;
         } else {
             tgtConfigCombo = configCombo;
             tgtInfoLabel = infoLabel;
@@ -327,6 +334,7 @@ public class DataSyncPanel extends AbsJPanl {
             tgtSyncSchemaCombo = schemaCombo;
             tgtSyncTablePanel = tableCheckPanel;
             tgtSchemaPanel = schemaRow;
+            tgtSchemaLabel = schemaLabel;
         }
         
         return sourcePanel;
@@ -471,12 +479,15 @@ public class DataSyncPanel extends AbsJPanl {
     }
     
     /**
-     * 按数据库类型重置 Schema 下拉与表选择面板的占位状态
+     * 按数据库类型重置 Schema/超级表 下拉与表选择面板的占位状态
      */
-    private void resetMetadataPanels(boolean isPg, JComboBox<String> schemaCombo, JPanel tablePanel) {
+    private void resetMetadataPanels(boolean isPg, boolean isTaos, JComboBox<String> schemaCombo, JPanel tablePanel) {
         if (isPg) {
             schemaCombo.setModel(new DefaultComboBoxModel<>(new String[] {UiConstants.PLACEHOLDER_QUERYING}));
             setTableCheckItems(tablePanel, UiConstants.PLACEHOLDER_SELECT_SCHEMA);
+        } else if (isTaos) {
+            schemaCombo.setModel(new DefaultComboBoxModel<>(new String[] {UiConstants.PLACEHOLDER_QUERYING}));
+            setTableCheckItems(tablePanel, UiConstants.PLACEHOLDER_STABLE_FIRST);
         } else {
             schemaCombo.setModel(new DefaultComboBoxModel<>(new String[] {UiConstants.PLACEHOLDER_CONNECT_FIRST}));
             setTableCheckItems(tablePanel, UiConstants.PLACEHOLDER_QUERYING);
@@ -622,10 +633,16 @@ public class DataSyncPanel extends AbsJPanl {
      */
     private void onSourceConfigChanged() {
         String srcType = getSelectedSourceDbType();
-        boolean isPostgres = DbType.fromString(srcType) == DbType.POSTGRESQL;
-        // 显示/隐藏 Schema 行
-        srcSchemaPanel.setVisible(isPostgres);
-        tgtSchemaPanel.setVisible(isPostgres);
+        DbType srcDbType = DbType.fromString(srcType);
+        boolean isPostgres = srcDbType == DbType.POSTGRESQL;
+        boolean isTaos = srcDbType == DbType.TAOS;
+        // 显示/隐藏 Schema 行（PostgreSQL 显示模式，TDengine 显示超级表）
+        boolean showSchemaRow = isPostgres || isTaos;
+        srcSchemaPanel.setVisible(showSchemaRow);
+        tgtSchemaPanel.setVisible(showSchemaRow);
+        srcSchemaLabel.setText(isTaos ? "超级表:" : "模式:");
+        tgtSchemaLabel.setText(isTaos ? "超级表:" : "模式:");
+        srcTableLabel.setText(isTaos ? "子表:" : "表:");
         
         // 过滤目标库下拉：同类型 + 排除与源库同名
         DataSource srcDs = getSelectedSource(Side.SOURCE);
@@ -656,7 +673,8 @@ public class DataSyncPanel extends AbsJPanl {
         if (!isPostgres) {
             srcSyncSchemaCombo.setSelectedItem("");
         }
-        String tableHint = isPostgres ? UiConstants.PLACEHOLDER_SELECT_SCHEMA : UiConstants.PLACEHOLDER_CONNECT_FIRST;
+        String tableHint = isPostgres ? UiConstants.PLACEHOLDER_SELECT_SCHEMA
+                : (isTaos ? UiConstants.PLACEHOLDER_STABLE_FIRST : UiConstants.PLACEHOLDER_CONNECT_FIRST);
         setTableCheckItems(srcSyncTablePanel, tableHint);
         // 目标库仍有效时，同步清空目标库面板
         if (tgtValid) {
@@ -778,16 +796,17 @@ public class DataSyncPanel extends AbsJPanl {
             return;
         }
         String schema = sel.toString().trim();
-        if (schema.isEmpty() || schema.startsWith("（")) {
-            // 未选中有效 Schema，清空表列表
-            setTableCheckItems(tablePanel, UiConstants.PLACEHOLDER_SELECT_SCHEMA);
-            return;
-        }
-        
         DataSource ds = getSelectedSource(side);
         if (ds == null) {
             return;
         }
+        boolean isTaos = ds.getDbTypeEnum() == DbType.TAOS;
+        if (schema.isEmpty() || schema.startsWith("（")) {
+            // 未选中有效 Schema/超级表，清空表列表
+            setTableCheckItems(tablePanel, isTaos ? UiConstants.PLACEHOLDER_STABLE_FIRST : UiConstants.PLACEHOLDER_SELECT_SCHEMA);
+            return;
+        }
+        // TAOS: schema 字段复用为超级表名，供 fetchTables 列出子表
         ds.setSchema(schema);
         
         // 切换已有连接的 search_path，确保后续查询使用用户选中的 schema
@@ -1445,6 +1464,19 @@ public class DataSyncPanel extends AbsJPanl {
     }
     
     /**
+     * 后台加载 TDengine 超级表到第二级下拉（选中后由 onSchemaSelected 列出子表）
+     */
+    private void fetchStablesInBackground(JComboBox<String> stableCombo, DataSource ds) {
+        new Thread(() -> {
+            List<String> stables = DbConnector.fetchStables(ds);
+            SwingUtilities.invokeLater(() -> {
+                stables.add(0, UiConstants.PLACEHOLDER_SELECT_STABLE);
+                stableCombo.setModel(new DefaultComboBoxModel<>(stables.toArray(new String[0])));
+            });
+        }).start();
+    }
+    
+    /**
      * 刷新连接：先关闭旧连接，再重新连接数据库，然后重新加载元数据
      */
     private void refreshConnection(Side side, JLabel infoLabel) {
@@ -1467,10 +1499,10 @@ public class DataSyncPanel extends AbsJPanl {
         
         appendLog(UiConstants.LOG_REFRESH + "正在刷新" + sideLabel + "连接…");
         
-        // 重置 Schema 和表选择
+        // 重置 Schema/超级表 和表选择
         JComboBox<String> schemaCombo = side == Side.SOURCE ? srcSyncSchemaCombo : tgtSyncSchemaCombo;
         JPanel tablePanel = side == Side.SOURCE ? srcSyncTablePanel : tgtSyncTablePanel;
-        resetMetadataPanels(ds.isPostgresql(), schemaCombo, tablePanel);
+        resetMetadataPanels(ds.isPostgresql(), ds.getDbTypeEnum() == DbType.TAOS, schemaCombo, tablePanel);
         
         // 先关闭旧连接
         closeConnection(side, false);
@@ -1722,14 +1754,18 @@ public class DataSyncPanel extends AbsJPanl {
                     
                     // 加载元数据
                     boolean isPg = ds.isPostgresql();
+                    boolean isTaos = ds.getDbTypeEnum() == DbType.TAOS;
                     JComboBox<String> sCombo = side == Side.SOURCE ? syncPanel.srcSyncSchemaCombo : syncPanel.tgtSyncSchemaCombo;
                     JPanel tPanel = side == Side.SOURCE ? syncPanel.srcSyncTablePanel : syncPanel.tgtSyncTablePanel;
                     
                     // 重置为默认状态
-                    syncPanel.resetMetadataPanels(isPg, sCombo, tPanel);
+                    syncPanel.resetMetadataPanels(isPg, isTaos, sCombo, tPanel);
                     
                     if (isPg) {
                         syncPanel.fetchSchemasInBackground(sCombo, ds);
+                    } else if (isTaos) {
+                        // TDengine: 先加载超级表，选中后再列出子表
+                        syncPanel.fetchStablesInBackground(sCombo, ds);
                     } else {
                         syncPanel.fetchTablesInBackground(tPanel, ds, null);
                     }

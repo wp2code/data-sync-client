@@ -1,6 +1,7 @@
 package com.omnikit.core;
 
 import com.omnikit.model.DataSource;
+import com.omnikit.model.DbType;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.ResultSet;
@@ -87,7 +88,9 @@ public class DbConnector {
         Connection conn = null;
         try {
             conn = getConnection(ds);
-            return "[SUCCESS] 连接成功 → " + ds.getDbType().toUpperCase() + " " + ds.getHost() + ":" + ds.getPort() + "/" + ds.getDbName();
+            String dbName = ds.getDbName();
+            String target = ds.getHost() + ":" + ds.getPort() + (dbName != null && !dbName.isBlank() ? "/" + dbName : "");
+            return "[SUCCESS] 连接成功 → " + ds.getDbType().toUpperCase() + " " + target;
         } catch (ClassNotFoundException e) {
             return "[FAILED] 数据库驱动未找到 → " + e.getMessage();
         } catch (SQLException e) {
@@ -141,6 +144,32 @@ public class DbConnector {
     }
     
     /**
+     * 查询 TDengine 当前数据库中的所有超级表（SHOW STABLES）
+     *
+     * @param ds 数据源配置（需为 TAOS 且已选定数据库）
+     * @return 超级表名称列表，失败或非 TDengine 时返回空列表
+     */
+    public static List<String> fetchStables(DataSource ds) {
+        List<String> stables = new ArrayList<>();
+        if (ds.getDbTypeEnum() != DbType.TAOS || !ds.isValid()) {
+            return stables;
+        }
+        try (Connection conn = getConnection(ds);
+                Statement stmt = conn.createStatement();
+                ResultSet rs = stmt.executeQuery("SHOW STABLES")) {
+            while (rs.next()) {
+                String stable = rs.getString(1);
+                if (stable != null && !stable.isBlank() && !stables.contains(stable)) {
+                    stables.add(stable);
+                }
+            }
+        } catch (Exception e) {
+            // 不抛异常，返回空列表
+        }
+        return stables;
+    }
+    
+    /**
      * 查询 PostgreSQL 数据库中的所有 Schema（非系统 schema）
      *
      * @param ds 数据源配置（需为 PostgreSQL 且已填充连接信息）
@@ -167,10 +196,10 @@ public class DbConnector {
     }
     
     /**
-     * 查询指定 Schema / Database 下的所有用户表
+     * 查询指定 Schema / Database / 超级表 下的所有用户表
      *
      * @param ds     数据源配置
-     * @param schema PostgreSQL 时为 schema 名，MySQL 时为 null（用 dbName 作 catalog）
+     * @param schema PostgreSQL 时为 schema 名，MySQL 时为 null（用 dbName 作 catalog），TDengine 时为超级表名（列出其子表）
      * @return 表名列表
      */
     public static List<String> fetchTables(DataSource ds, String schema) {
@@ -179,7 +208,21 @@ public class DbConnector {
             return tables;
         }
         try (Connection conn = getConnection(ds)) {
-            if (ds.isPostgresql()) {
+            if (ds.getDbTypeEnum() == DbType.TAOS) {
+                // TDengine: 选中超级表时列出其子表，未选时列出当前库的普通表
+                String sql = (schema != null && !schema.isBlank())
+                        ? "SELECT table_name FROM information_schema.ins_tables WHERE stable_name = '" + schema.replace("'", "''") + "'"
+                        : "SHOW TABLES";
+                try (Statement stmt = conn.createStatement();
+                        ResultSet rs = stmt.executeQuery(sql)) {
+                    while (rs.next()) {
+                        String tableName = rs.getString(1);
+                        if (tableName != null && !tableName.isBlank() && !tables.contains(tableName)) {
+                            tables.add(tableName);
+                        }
+                    }
+                }
+            } else if (ds.isPostgresql()) {
                 // PostgreSQL: 使用 schema 模式查询
                 try (ResultSet rs = conn.getMetaData().getTables(null, schema, "%", new String[] {"TABLE"})) {
                     while (rs.next()) {
