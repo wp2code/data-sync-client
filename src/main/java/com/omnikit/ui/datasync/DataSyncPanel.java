@@ -13,13 +13,16 @@ import com.omnikit.core.OmniKitService;
 import com.omnikit.model.ConnectionWrapper;
 import com.omnikit.model.DataSource;
 import com.omnikit.model.DbType;
+import com.omnikit.model.FilterCondition;
 import com.omnikit.model.Script;
 import com.omnikit.model.Side;
+import com.omnikit.model.SyncTemplate;
 import com.omnikit.ui.UiConstants;
 import com.omnikit.util.ConfigUtil;
 import com.omnikit.util.GlobalUtil;
 import com.omnikit.util.IconUtil;
 import com.omnikit.util.LogUtil;
+import com.omnikit.util.SourceFilterUtil;
 import java.awt.*;
 import java.awt.event.*;
 import java.sql.Connection;
@@ -28,6 +31,7 @@ import java.sql.Statement;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -44,7 +48,7 @@ import lombok.extern.slf4j.Slf4j;
  * 数据同步内容面板 — 源/目标库选择、连接管理、批量同步、DDL/INSERT 导出、表结构比较
  */
 @Slf4j
-public class DataSyncPanel extends AbsJPanl {
+            public class DataSyncPanel extends AbsJPanl {
     public static final String NAME = "sync";
     // ────────── 源库选择组件 ──────────
     private IconJComboBox srcConfigCombo;
@@ -74,7 +78,11 @@ public class DataSyncPanel extends AbsJPanl {
     
     private LinkJLabel diffLink;
     
-    private JCheckBox truncateCheckBox;
+    /** 上次确认的同步规则：再次点「开始同步」时用它回显三项规则与筛选条件（仅本次会话） */
+    private SyncConfirmDialog.RuleDraft lastRule;
+    
+    /** 上次确认规则所属的源作用域：作用域一变就不再套用，避免把别的库的规则带过来 */
+    private String[] lastRuleScope;
     
     private JPanel srcSchemaPanel;
     
@@ -518,25 +526,155 @@ public class DataSyncPanel extends AbsJPanl {
                 compareTableStructure();
             }
         });
+        syncButton.setToolTipText("点此先确认本次同步的规则（清空目标表 / 忽略自增ID / 源数据筛选），确认后才开始同步");
         syncButton.setAlignmentX(Component.CENTER_ALIGNMENT);
         syncButton.addActionListener(e -> startSync());
-        
-        truncateCheckBox = new JCheckBox("同步前先清空目标表");
-        truncateCheckBox.setFont(UiConstants.FONT_SANS_12);
-        truncateCheckBox.setAlignmentX(Component.CENTER_ALIGNMENT);
-        truncateCheckBox.setToolTipText("勾选后，同步数据前会先清空（TRUNCATE）目标表所有数据");
+        JButton templateSyncBtn = ButtonFactory.createSecondary("按模板同步");
+        templateSyncBtn.setAlignmentX(Component.CENTER_ALIGNMENT);
+        templateSyncBtn.setToolTipText("选择已保存的模板，直接按模板里的源库、目标库、表与规则同步，无需在主界面选择源数据库和目标数据库");
+        templateSyncBtn.addActionListener(e -> syncByTemplate());
         
         panel.add(Box.createVerticalGlue());
         panel.add(arrowLabel);
         panel.add(Box.createRigidArea(new Dimension(0, 15)));
-        panel.add(truncateCheckBox);
-        panel.add(Box.createRigidArea(new Dimension(0, 8)));
+        // 「按模板同步」放在「开始同步」上面：已有模板时不必选源/目标库，可直接一键按模板同步
+        panel.add(templateSyncBtn);
+        panel.add(Box.createRigidArea(new Dimension(0, 10)));
         panel.add(syncButton);
-        panel.add(Box.createRigidArea(new Dimension(0, 8)));
+        panel.add(Box.createRigidArea(new Dimension(0, 10)));
         panel.add(diffLink);
         panel.add(Box.createVerticalGlue());
         
         return panel;
+    }
+    
+    // ────────── 源数据筛选 ──────────
+    
+    /**
+     * 当前筛选作用域：源数据源 + 库 + schema。筛选只决定读取哪些行，因此与目标侧无关；源未选择时返回 null
+     */
+    private String[] currentFilterScope() {
+        DataSource source = getSelectedSource(Side.SOURCE);
+        if (source == null) {
+            return null;
+        }
+        return new String[] {source.getSourceName(), comboScopeValue(srcDbCombo), nullToEmpty(getSelectedSchema(Side.SOURCE))};
+    }
+    
+    /**
+     * 打开确认弹窗时的初始规则：优先用本次会话上次确认的规则（含筛选条件）；
+     * 没有时从空规则开始，条件不再从按表配置里回显
+     */
+    private SyncConfirmDialog.RuleDraft resolveInitialRule(String[] scope) {
+        if (lastRule != null && Arrays.equals(scope, lastRuleScope)) {
+            return lastRule;
+        }
+        return new SyncConfirmDialog.RuleDraft(false, false, false, new LinkedHashMap<>());
+    }
+    
+    /**
+     * 模板 → 弹窗规则快照（三项开关 + 筛选条件）
+     */
+    private static SyncConfirmDialog.RuleDraft toRuleDraft(SyncTemplate template) {
+        return new SyncConfirmDialog.RuleDraft(template.isTruncateBeforeSync(), template.isIgnoreAutoIncrement(),
+                template.isFilterEnabled(), template.getFilters());
+    }
+    
+    /**
+     * 保存同步模板：写入本地配置并输出日志
+     *
+     * @return 是否保存成功（弹窗据此显示保存状态）
+     */
+    private boolean saveSyncTemplate(SyncTemplate template) {
+        if (!ConfigUtil.saveSyncTemplate(template)) {
+            appendLog(UiConstants.LOG_ERROR + "同步模板「" + template.getName() + "」保存失败：未写入本地配置，请稍后重试");
+            return false;
+        }
+        appendLog(UiConstants.LOG_SYNC + "已保存同步模板「" + template.getName() + "」"
+                + (template.getRemark().isEmpty() ? "" : "（备注：" + template.getRemark() + "）") + "：源["
+                + describeEndpoint(template.getSourceName(), template.getSourceDb(), template.getSourceSchema()) + "] → 目标["
+                + describeEndpoint(template.getTargetName(), template.getTargetDb(), template.getTargetSchema()) + "]，共 "
+                + template.getTables().size() + " 张表，" + describeTemplateRules(template));
+        return true;
+    }
+    
+    /**
+     * 模板名称是否已存在（读取本地配置）：保存模板时用于重名校验，新增与编辑均不得与已有模板重名
+     */
+    private static boolean syncTemplateExists(String name) {
+        Map<String, SyncTemplate> templates = ConfigUtil.loadSyncTemplates();
+        return templates != null && templates.containsKey(name);
+    }
+    
+    /**
+     * 删除一份已保存的同步模板
+     *
+     * @return 是否删除成功
+     */
+    private boolean deleteSyncTemplate(String name) {
+        if (!ConfigUtil.deleteSyncTemplate(name)) {
+            appendLog(UiConstants.LOG_ERROR + "同步模板「" + name + "」删除失败");
+            return false;
+        }
+        appendLog(UiConstants.LOG_SYNC + "已删除同步模板「" + name + "」");
+        return true;
+    }
+    
+    /**
+     * 模板规则摘要：三项开关与筛选情况
+     */
+    private static String describeTemplateRules(SyncTemplate template) {
+        return "清空目标表=" + (template.isTruncateBeforeSync() ? "是" : "否") + "，忽略自增ID="
+                + (template.isIgnoreAutoIncrement() ? "是" : "否")
+                + (template.isFilterEnabled() ? "，筛选=" + buildFilterText(template.getFilters()) : "，未启用筛选");
+    }
+    
+    /**
+     * 数据源/库/模式 的可读描述（用于日志与模板列表）
+     */
+    private static String describeEndpoint(String sourceName, String db, String schema) {
+        StringBuilder text = new StringBuilder(sourceName == null ? "" : sourceName);
+        if (db != null && !db.isBlank()) {
+            text.append(" / ").append(db);
+        }
+        if (schema != null && !schema.isBlank()) {
+            text.append(" / ").append(schema);
+        }
+        return text.toString();
+    }
+    
+    /**
+     * 生成“源表: 条件”的可读文本
+     */
+    private static String buildFilterText(Map<String, List<FilterCondition>> filters) {
+        StringBuilder text = new StringBuilder();
+        for (Map.Entry<String, List<FilterCondition>> entry : filters.entrySet()) {
+            String describe = SourceFilterUtil.describe(entry.getValue());
+            if (describe.isEmpty()) {
+                continue;
+            }
+            if (text.length() > 0) {
+                text.append("，");
+            }
+            text.append(entry.getKey()).append(": ").append(describe);
+        }
+        return text.toString();
+    }
+    
+    /**
+     * 从下拉框取作用域值：占位提示（以“（”开头）视为未选择
+     */
+    private static String comboScopeValue(JComboBox<String> combo) {
+        Object selected = combo == null ? null : combo.getSelectedItem();
+        if (selected == null) {
+            return "";
+        }
+        String value = selected.toString().trim();
+        return value.startsWith("（") ? "" : value;
+    }
+    
+    private static String nullToEmpty(String value) {
+        return value == null ? "" : value.trim();
     }
     
     // ────────── 日志面板 ──────────
@@ -683,6 +821,7 @@ public class DataSyncPanel extends AbsJPanl {
             }
             setTableCheckItems(tgtSyncTablePanel, tableHint);
         }
+        // 切换数据源后作用域已变（规则与筛选都在确认弹窗里按作用域重新读取）
     }
     
     // ────────── Database → Schema → Table 联动 ──────────
@@ -1572,48 +1711,114 @@ public class DataSyncPanel extends AbsJPanl {
             return;
         }
         
-        // ── 确认弹窗 ──
-        StringBuilder confirmMsg = new StringBuilder("确认同步以下 " + srcTables.size() + " 个表？\n\n");
-        for (int i = 0; i < srcTables.size(); i++) {
-            confirmMsg.append("  • ").append(srcTables.get(i));
-            
-            if (i < srcTables.size() - 1) {
-                confirmMsg.append("\n");
-            }
-        }
-        
-        if (truncateCheckBox.isSelected()) {
-            confirmMsg.append("\n\n⚠ 已勾选\"同步前清空目标表\"，目标表现有数据将被删除！");
-        }
-        int confirm = JOptionPane.showConfirmDialog(this, confirmMsg.toString(), "确认同步", JOptionPane.OK_CANCEL_OPTION,
-                JOptionPane.QUESTION_MESSAGE);
-        if (confirm != JOptionPane.OK_OPTION) {
+        // ── 确认同步弹窗：三项规则（清空目标表 / 忽略自增ID / 源数据筛选）与已保存模板都在这里确认 ──
+        final String[] scope = currentFilterScope();
+        if (scope == null) {
+            JOptionPane.showMessageDialog(this, "请先选择源数据库：同步规则按数据源区分", "参数不完整", JOptionPane.WARNING_MESSAGE);
             return;
+        }
+        final String srcDb = comboScopeValue(srcDbCombo);
+        final String tgtDb = comboScopeValue(tgtDbCombo);
+        final String tgtSchemaValue = nullToEmpty(getSelectedSchema(Side.TARGET));
+        SyncConfirmDialog dialog = new SyncConfirmDialog(ownerFrame, source.getDbTypeEnum(), srcTables, resolveInitialRule(scope),
+                describeEndpoint(target.getSourceName(), tgtDb, tgtSchemaValue), srcName + "→" + tgtName, "", null,
+                DataSyncPanel::syncTemplateExists, new SyncConfirmDialog.TemplateStore() {
+                    @Override
+                    public boolean save(String name, String remark, SyncConfirmDialog.RuleDraft rule, List<String> dialogTables) {
+                        // 模板整份保存：备注 + 源/目标数据源+库+模式、本次同步的表、三项规则与筛选条件快照
+                        return saveSyncTemplate(new SyncTemplate(name, remark, source.getSourceName(), srcDb, scope[2],
+                                target.getSourceName(), tgtDb, tgtSchemaValue, dialogTables, rule.isTruncateBeforeSync(),
+                                rule.isIgnoreAutoIncrement(), rule.isFilterEnabled(), rule.getFilters()));
+                    }
+                },
+                // 列元数据按表懒加载：切到某张表时才建连读取，避免一次为几十张表各开一个连接
+                table -> {
+                    Map<String, String> columns = new LinkedHashMap<>();
+                    for (DbConnector.ColumnDetail column : DbConnector.fetchColumnDetails(source, table, scope[2])) {
+                        columns.put(column.columnName, column.dataType == null ? "" : column.dataType);
+                    }
+                    return columns;
+                },
+                // 试运行走与同步相同的表名限定与 WHERE 包裹方式，预览结果即同步结果（取前 50 行样例）
+                (table, where) -> DbConnector.previewSourceData(source, scope[2], table, where, 50));
+        dialog.setVisible(true);
+        if (!dialog.isConfirmed()) {
+            appendLog(UiConstants.LOG_SYNC + "已取消同步：未开始读取任何数据");
+            return;
+        }
+        // 弹窗期间后台连接流程可能切换数据源 / 库 / 模式，避免把规则记到别的源作用域上
+        if (!Arrays.equals(scope, currentFilterScope())) {
+            JOptionPane.showMessageDialog(this, "源作用域已变更（数据源 / 库 / 模式被切换），本次同步未开始，请重新确认", "作用域已变更",
+                    JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        final SyncConfirmDialog.RuleDraft rule = dialog.getRule();
+        lastRule = rule;
+        lastRuleScope = scope.clone();
+        // 捕获当前连接引用：手工同步复用主界面已建立的源 / 目标连接
+        final ConnectionWrapper[] wrappers = new ConnectionWrapper[] {srcConn, tgtConn};
+        executeSync(source, target, srcTables, srcSchema, tgtSchema, rule, () -> waitForConnection(wrappers[0], Side.SOURCE),
+                () -> waitForConnection(wrappers[1], Side.TARGET), new ArrayList<>(), "开始批量同步");
+    }
+    
+    /**
+     * 按已确认的规则执行批量同步（手工同步与按模板同步共用）：条件在这里拍成 SQL 片段快照，后台线程不再访问弹窗或可变缓存；
+     * 本次自建的连接（按模板同步）在同步结束后统一关闭
+     *
+     * @param srcTables             本次要同步的源表
+     * @param srcSchema             源模式（PostgreSQL 必填，其余传空串）
+     * @param tgtSchema             目标模式
+     * @param rule                  确认后的规则与筛选条件
+     * @param srcConnectionSupplier 后台线程获取源连接的提供者（手工同步等待面板连接；按模板同步单独建连）
+     * @param tgtConnectionSupplier 后台线程获取目标连接的提供者
+     * @param ownedConnections      本次同步自建、需要在结束后关闭的连接
+     * @param startLabel            日志里的同步起始标题
+     */
+    private void executeSync(DataSource source, DataSource target, List<String> srcTables, String srcSchema, String tgtSchema,
+            SyncConfirmDialog.RuleDraft rule, ConnectionProvider srcConnectionSupplier, ConnectionProvider tgtConnectionSupplier,
+            List<Connection> ownedConnections, String startLabel) {
+        // 可视化条件在这里拍成 SQL 片段快照：后台线程不再访问模型对象，也不重复判断列类型
+        Map<String, List<FilterCondition>> conditionOf = new LinkedHashMap<>();
+        Map<String, String> filterOf = new LinkedHashMap<>();
+        for (String srcTable : srcTables) {
+            List<FilterCondition> conditions = rule.isFilterEnabled() ? rule.getFilters().get(srcTable) : null;
+            String where = SourceFilterUtil.buildWhere(conditions, source.getDbTypeEnum());
+            if (where == null || where.isBlank()) {
+                continue;
+            }
+            conditionOf.put(srcTable, conditions);
+            filterOf.put(srcTable, where);
         }
         
         syncButton.setEnabled(false);
-        final boolean truncateBeforeSync = truncateCheckBox.isSelected();
+        final boolean truncateBeforeSync = rule.isTruncateBeforeSync();
+        final boolean ignoreAutoIncrement = rule.isIgnoreAutoIncrement();
+        final boolean isPostgres = source.isPostgresql();
         final List<String> finalSrcTables = new ArrayList<>(srcTables);
         final String finalSrcSchema = srcSchema;
         final String finalTgtSchema = tgtSchema;
+        final Map<String, String> finalFilterOf = new LinkedHashMap<>(filterOf);
         
-        appendLog(UiConstants.LOG_SYNC + "======== 开始批量同步 " + finalSrcTables.size() + " 个表 ========");
+        appendLog(UiConstants.LOG_SYNC + "======== " + startLabel + " " + finalSrcTables.size() + " 个表 ========");
         if (truncateBeforeSync) {
             appendLog(UiConstants.LOG_SYNC + "已开启\"同步前清空目标表\"，将先清空目标表数据");
         }
+        if (ignoreAutoIncrement) {
+            appendLog(UiConstants.LOG_SYNC + "已开启\"忽略自增ID\"，同步时将尝试跳过自增列（源表无自增列或读取失败时仍写入全部列）");
+        }
+        if (!filterOf.isEmpty()) {
+            appendLog(UiConstants.LOG_SYNC + "已配置源数据筛选（只同步符合条件的行）：" + buildFilterText(conditionOf));
+        }
         
         Consumer<String> logConsumer = msg -> SwingUtilities.invokeLater(() -> appendLog(msg));
-        
-        // 捕获当前连接引用
-        final ConnectionWrapper[] wrappers = new ConnectionWrapper[] {srcConn, tgtConn};
         
         new Thread(() -> {
             int totalSyncedRows = 0;
             int failedTables = 0;
             
             try {
-                ConnectionWrapper srcWrapper = waitForConnection(wrappers[0], Side.SOURCE);
-                ConnectionWrapper tgtWrapper = waitForConnection(wrappers[1], Side.TARGET);
+                ConnectionWrapper srcWrapper = srcConnectionSupplier.get();
+                ConnectionWrapper tgtWrapper = tgtConnectionSupplier.get();
                 
                 for (int i = 0; i < finalSrcTables.size(); i++) {
                     String tableName = finalSrcTables.get(i);
@@ -1623,8 +1828,10 @@ public class DataSyncPanel extends AbsJPanl {
                                     : "[" + (i + 1) + "/" + finalSrcTables.size() + "] 源[" + tableName + "] → 目标[" + tableName + "]";
                     appendLog(UiConstants.LOG_SYNC + logPrefix + " 开始…");
                     
-                    int rows = syncService.syncTableWithConn(source, target, tableName, tableName, truncateBeforeSync, srcWrapper, tgtWrapper,
-                            logConsumer);
+                    // 筛选条件用界面线程算好的快照，后台线程不再读可变缓存
+                    String sourceFilter = finalFilterOf.get(tableName);
+                    int rows = syncService.syncTableWithConn(source, target, tableName, tableName, truncateBeforeSync, ignoreAutoIncrement,
+                            sourceFilter, srcWrapper, tgtWrapper, logConsumer);
                     if (rows >= 0) {
                         totalSyncedRows += rows;
                         appendLog(UiConstants.LOG_SYNC + logPrefix + " 完成，同步 " + rows + " 条");
@@ -1654,8 +1861,159 @@ public class DataSyncPanel extends AbsJPanl {
                     appendLog(UiConstants.LOG_ERROR + "同步异常: " + ex.getMessage());
                     syncButton.setEnabled(true);
                 });
+            } finally {
+                // 按模板同步单独建的连接不复用主界面连接，同步结束即关闭
+                for (Connection owned : ownedConnections) {
+                    DbConnector.closeQuietly(owned);
+                }
             }
         }).start();
+    }
+    
+    /**
+     * 后台线程取连接：允许抛受检异常，由同步线程统一按异常处理
+     */
+    @FunctionalInterface
+    private interface ConnectionProvider {
+        
+        ConnectionWrapper get() throws Exception;
+    }
+    
+    // ────────── 按模板同步 ──────────
+    
+    /**
+     * 按模板同步入口：选择一份已保存的模板，直接按模板记录的源/目标、库、表与规则同步，
+     * 不依赖主界面当前选择的源数据库和目标数据库
+     */
+    private void syncByTemplate() {
+        Map<String, SyncTemplate> templates = ConfigUtil.loadSyncTemplates();
+        if (templates == null) {
+            appendLog(UiConstants.LOG_ERROR + "读取同步模板失败：请稍后重试");
+            JOptionPane.showMessageDialog(this, "读取同步模板失败，请稍后重试", "读取失败", JOptionPane.ERROR_MESSAGE);
+            return;
+        }
+        if (templates.isEmpty()) {
+            JOptionPane.showMessageDialog(this,
+                    "还没有保存的同步模板\n请先点「开始同步」确认规则，在确认弹窗里点「保存模板」，保存后即可直接按模板同步", "暂无模板",
+                    JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+        SyncTemplateDialog dialog = new SyncTemplateDialog(ownerFrame, templates, this::deleteSyncTemplate);
+        dialog.setVisible(true);
+        if (!dialog.isConfirmed()) {
+            return;
+        }
+        SyncTemplate selected = dialog.getSelectedTemplate();
+        if (selected == null) {
+            return;
+        }
+        runTemplateSync(selected);
+    }
+    
+    /**
+     * 按模板执行同步：重新加载模板记录的源/目标数据源并套用库与模式，确认规则（可微调后再次保存模板）后单独建连同步；
+     * 全程不读取也不修改主界面当前选择的源/目标库与连接
+     */
+    private void runTemplateSync(SyncTemplate template) {
+        final String templateName = template.getName();
+        DataSource source = template.getSourceName().isEmpty() ? null : ConfigUtil.loadDataSourceByName(template.getSourceName());
+        DataSource target = template.getTargetName().isEmpty() ? null : ConfigUtil.loadDataSourceByName(template.getTargetName());
+        if (source == null || target == null) {
+            String missing = source == null ? "源数据源「" + template.getSourceName() + "」" : "目标数据源「" + template.getTargetName() + "」";
+            JOptionPane.showMessageDialog(this, "模板「" + templateName + "」记录的" + missing + "不存在，请重新选择模板或先创建该数据源", "模板不可用",
+                    JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        if (source.getSourceName() != null && source.getSourceName().equals(target.getSourceName())) {
+            JOptionPane.showMessageDialog(this, "模板「" + templateName + "」的源数据库和目标数据库不能是同一个数据源", "配置错误", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        // 套用模板保存的库与模式（不读取主界面当前下拉框）
+        if (!template.getSourceDb().isEmpty()) {
+            source.setDbName(template.getSourceDb());
+        }
+        if (!template.getTargetDb().isEmpty()) {
+            target.setDbName(template.getTargetDb());
+        }
+        source.setSchema(template.getSourceSchema());
+        target.setSchema(template.getTargetSchema());
+        final boolean isPostgres = source.isPostgresql();
+        final String srcSchema = isPostgres ? template.getSourceSchema() : "";
+        final String tgtSchema = isPostgres ? template.getTargetSchema() : "";
+        if (isPostgres) {
+            if (srcSchema.isEmpty() || tgtSchema.isEmpty()) {
+                JOptionPane.showMessageDialog(this, "模板「" + templateName + "」缺少 PostgreSQL 模式，请重新通过「开始同步」保存该模板", "模板不可用",
+                        JOptionPane.WARNING_MESSAGE);
+                return;
+            }
+            if (!srcSchema.equals(tgtSchema)) {
+                JOptionPane.showMessageDialog(this, "模板「" + templateName + "」中的目标模式与源模式不一致，请重新通过「开始同步」保存该模板", "模板不可用",
+                        JOptionPane.WARNING_MESSAGE);
+                return;
+            }
+        }
+        final List<String> tables = new ArrayList<>(template.getTables());
+        if (tables.isEmpty()) {
+            JOptionPane.showMessageDialog(this, "模板「" + templateName + "」没有保存要同步的表，请重新保存模板", "模板不可用", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        if (!source.isValid()) {
+            JOptionPane.showMessageDialog(this, "模板「" + templateName + "」的源数据库参数不完整，请先在数据源管理中补全", "参数不完整", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        if (!target.isValid()) {
+            JOptionPane.showMessageDialog(this, "模板「" + templateName + "」的目标数据库参数不完整，请先在数据源管理中补全", "参数不完整", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        
+        final DataSource finalSource = source;
+        final DataSource finalTarget = target;
+        final String srcDb = template.getSourceDb();
+        final String tgtDb = template.getTargetDb();
+        final String srcSchemaValue = template.getSourceSchema();
+        final String tgtSchemaValue = template.getTargetSchema();
+        SyncConfirmDialog dialog = new SyncConfirmDialog(ownerFrame, finalSource.getDbTypeEnum(), tables, toRuleDraft(template),
+                describeEndpoint(finalTarget.getSourceName(), tgtDb, tgtSchemaValue), templateName, template.getRemark(),
+                templateName, DataSyncPanel::syncTemplateExists, new SyncConfirmDialog.TemplateStore() {
+                    @Override
+                    public boolean save(String name, String remark, SyncConfirmDialog.RuleDraft rule, List<String> dialogTables) {
+                        // 按模板同步时再次保存：源/目标与库/模式沿用当前模板，备注、表和规则取本次编辑结果
+                        return saveSyncTemplate(new SyncTemplate(name, remark, finalSource.getSourceName(), srcDb, srcSchemaValue,
+                                finalTarget.getSourceName(), tgtDb, tgtSchemaValue, dialogTables, rule.isTruncateBeforeSync(),
+                                rule.isIgnoreAutoIncrement(), rule.isFilterEnabled(), rule.getFilters()));
+                    }
+                },
+                // 列元数据按表懒加载：用模板记录的源库与模式建连读取，不依赖主界面已连接的源库
+                table -> {
+                    Map<String, String> columns = new LinkedHashMap<>();
+                    for (DbConnector.ColumnDetail column : DbConnector.fetchColumnDetails(finalSource, table, srcSchema)) {
+                        columns.put(column.columnName, column.dataType == null ? "" : column.dataType);
+                    }
+                    return columns;
+                },
+                // 试运行走与同步相同的表名限定与 WHERE 包裹方式，预览结果即同步结果（取前 50 行样例）
+                (table, where) -> DbConnector.previewSourceData(finalSource, srcSchema, table, where, 50));
+        dialog.setVisible(true);
+        if (!dialog.isConfirmed()) {
+            appendLog(UiConstants.LOG_SYNC + "已取消按模板「" + templateName + "」同步：未开始读取任何数据");
+            return;
+        }
+        final SyncConfirmDialog.RuleDraft rule = dialog.getRule();
+        appendLog(UiConstants.LOG_SYNC + "按模板「" + templateName + "」同步：源[" + describeEndpoint(finalSource.getSourceName(),
+                finalSource.getDbName(), srcSchemaValue) + "] → 目标[" + describeEndpoint(finalTarget.getSourceName(),
+                        finalTarget.getDbName(), tgtSchemaValue) + "]，共 " + tables.size() + " 张表");
+        final List<Connection> ownedConnections = new ArrayList<>();
+        executeSync(finalSource, finalTarget, tables, srcSchema, tgtSchema, rule, () -> connectForSync(finalSource, ownedConnections),
+                () -> connectForSync(finalTarget, ownedConnections), ownedConnections, "开始按模板「" + templateName + "」批量同步");
+    }
+    
+    /**
+     * 按模板同步时单独建连：连接登记到本次同步的清理列表，同步结束后统一关闭，不改动主界面当前连接
+     */
+    private ConnectionWrapper connectForSync(DataSource ds, List<Connection> ownedConnections) throws Exception {
+        Connection conn = DbConnector.getConnection(ds);
+        ownedConnections.add(conn);
+        return new ConnectionWrapper(ds, conn);
     }
     
     // ────────── 连接等待 ──────────

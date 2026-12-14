@@ -2,12 +2,15 @@ package com.omnikit.util;
 
 import com.omnikit.model.AiEnvConfig;
 import com.omnikit.model.DataSource;
+import com.omnikit.model.FilterCondition;
 import com.omnikit.model.GitLabAuthConfig;
 import com.omnikit.model.KafkaConnection;
 import com.omnikit.model.KafkaTopic;
 import com.omnikit.model.ProgramConfig;
 import com.omnikit.model.Script;
+import com.omnikit.model.SyncTemplate;
 import java.util.List;
+import java.util.Map;
 
 /**
  * 数据源配置门面工具类。 委托给 SQLiteConfigUtil 单例执行实际的持久化操作。
@@ -296,5 +299,73 @@ public final class ConfigUtil {
             }
         }
         return new int[] {added, removed};
+    }
+    
+    // ────────── 同步源数据筛选（按源数据源 + 库 + schema 隔离，跨会话保留） ──────────
+    
+    /**
+     * 加载指定源作用域下的表筛选条件（表名 → 可视化条件列表）；无配置时返回空 Map，读取失败返回 null
+     */
+    public static Map<String, List<FilterCondition>> loadTableFilters(String sourceName, String sourceDb, String sourceSchema) {
+        return SQLiteConfigUtil.getInstance().loadTableFilters(sourceName, sourceDb, sourceSchema);
+    }
+    
+    /**
+     * 覆盖保存指定源作用域下的表筛选条件（传空 Map 等同于清除该作用域的全部筛选）
+     */
+    public static boolean saveTableFilters(String sourceName, String sourceDb, String sourceSchema, Map<String, List<FilterCondition>> filters) {
+        return SQLiteConfigUtil.getInstance().saveTableFilters(sourceName, sourceDb, sourceSchema, filters);
+    }
+    
+    /**
+     * 读取每张表已保存配置的名称（表名 → 配置名，默认名为表名）；读取失败返回空 Map
+     */
+    public static Map<String, String> loadTableFilterNames(String sourceName, String sourceDb, String sourceSchema) {
+        return SQLiteConfigUtil.getInstance().loadTableFilterNames(sourceName, sourceDb, sourceSchema);
+    }
+    
+    /**
+     * 读取单张表已保存的筛选条件（配置下拉里选中的那一份）：无配置返回空列表，读取失败返回 null
+     */
+    public static List<FilterCondition> loadTableFilter(String sourceName, String sourceDb, String sourceSchema, String table) {
+        return SQLiteConfigUtil.getInstance().loadTableFilter(sourceName, sourceDb, sourceSchema, table);
+    }
+    
+    /**
+     * 保存单张表的筛选配置（覆盖该表旧配置，不影响其它表）
+     */
+    public static boolean saveTableFilter(String sourceName, String sourceDb, String sourceSchema, String table, String configName,
+            List<FilterCondition> conditions) {
+        return SQLiteConfigUtil.getInstance().saveTableFilter(sourceName, sourceDb, sourceSchema, table, configName, conditions);
+    }
+    
+    /**
+     * 删除单张表的筛选配置（不影响其它表）
+     */
+    public static boolean deleteTableFilter(String sourceName, String sourceDb, String sourceSchema, String table) {
+        return SQLiteConfigUtil.getInstance().deleteTableFilter(sourceName, sourceDb, sourceSchema, table);
+    }
+    
+    // ────────── 同步模板（完整同步任务快照：源/目标库与表 + 规则与筛选条件） ──────────
+    
+    /**
+     * 加载全部已保存的同步模板（名称 → 模板）；无模板或读取失败返回空 Map
+     */
+    public static Map<String, SyncTemplate> loadSyncTemplates() {
+        return SQLiteConfigUtil.getInstance().loadSyncTemplates();
+    }
+    
+    /**
+     * 保存（覆盖）一份同步模板
+     */
+    public static boolean saveSyncTemplate(SyncTemplate template) {
+        return SQLiteConfigUtil.getInstance().saveSyncTemplate(template);
+    }
+    
+    /**
+     * 删除一份同步模板
+     */
+    public static boolean deleteSyncTemplate(String templateName) {
+        return SQLiteConfigUtil.getInstance().deleteSyncTemplate(templateName);
     }
 }

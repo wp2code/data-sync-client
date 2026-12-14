@@ -6,6 +6,7 @@ import java.awt.event.MouseEvent;
 import java.io.IOException;
 import java.text.SimpleDateFormat;
 import java.util.Date;
+import java.util.regex.Pattern;
 import javax.swing.*;
 import javax.swing.text.BadLocationException;
 import javax.swing.text.html.HTMLDocument;
@@ -36,6 +37,11 @@ public final class LogUtil {
     
     private static final SimpleDateFormat LOG_DATE_FORMAT = new SimpleDateFormat("HH:mm:ss.SSS");
     
+    /**
+     * 文档级 HTML 标签（html / head / body）。日志区域只能插入内联片段，文档级标签必须先剔除。
+     */
+    private static final Pattern HTML_DOCUMENT_TAG = Pattern.compile("(?i)</?(?:html|body|head)\\b[^>]*>");
+    
     
     public static JEditorPane createLogArea() {
         JEditorPane logArea = new JEditorPane();
@@ -58,7 +64,8 @@ public final class LogUtil {
     }
     
     /**
-     * 追加日志到 JEditorPane（HTML 格式）
+     * 追加日志到 JEditorPane（HTML 格式）。
+     * <p>插入内容会先归一为内联片段，详见 {@link #toInlineFragment(String)}。
      */
     public static void appendLog(String message, Object logArea) {
         boolean isNeedAppTime = !message.contains("<html>") && !hasTimestamp(message);
@@ -71,10 +78,11 @@ public final class LogUtil {
                 HTMLDocument doc = (HTMLDocument) jEditorPane.getDocument();
                 HTMLEditorKit kit = (HTMLEditorKit) jEditorPane.getEditorKit();
                 try {
-                    kit.insertHTML(doc, doc.getLength(), finalMessage + "<br>", 0, 0, null);
+                    kit.insertHTML(doc, doc.getLength(), toInlineFragment(finalMessage) + "<br>", 0, 0, null);
                     // 自动滚动到底部
                     jEditorPane.setCaretPosition(doc.getLength());
-                } catch (BadLocationException | IOException e) {
+                } catch (BadLocationException | IOException | RuntimeException e) {
+                    // 单条日志渲染失败不应影响界面与后续日志
                     logger.error("日志追加失败", e);
                 }
             });
@@ -86,6 +94,20 @@ public final class LogUtil {
     
     public static String logTime() {
         return "[" + LOG_DATE_FORMAT.format(new Date()) + "]";
+    }
+    
+    /**
+     * 把消息归一为可安全追加到已有 HTML 文档的内联片段（剔除 &lt;html&gt; / &lt;head&gt; / &lt;body&gt;）。
+     * <p>HTMLEditorKit.insertHTML 只适合插入片段：如果把完整文档反复插到已有文档末尾，解析器会不断嵌套
+     * html / body / p-implied 元素，元素树与已缓存的视图偏移逐渐失配，随后任意一次布局
+     * （如鼠标划过页签触发的 getPreferredSize）都会在 GlyphView 取换行点时抛出
+     * {@code IllegalArgumentException: offset out of bounds}。
+     */
+    private static String toInlineFragment(String message) {
+        if (message == null || message.indexOf('<') < 0) {
+            return message;
+        }
+        return HTML_DOCUMENT_TAG.matcher(message).replaceAll("");
     }
     
     /**
@@ -149,21 +171,21 @@ public final class LogUtil {
     public static String success(String message) {
         logger.info(message);
         return """
-                <html><body><span style="color: green;font-weight: bold;">%s</span></body></html>")
+                <html><body><span style="color: green;font-weight: bold;">%s</span></body></html>
                 """.formatted(withTime(message));
     }
     
     public static String failed(String message) {
         logger.error(message);
         return """
-                <html><body><span style="color: red;">%s</span></body></html>")
+                <html><body><span style="color: red;">%s</span></body></html>
                 """.formatted(withTime(message));
     }
     
     public static String warn(String message) {
         logger.warn(message);
         return """
-                <html><body><span style="color: orange;">%s</span></body></html>")
+                <html><body><span style="color: orange;">%s</span></body></html>
                 """.formatted(withTime(message));
     }
     

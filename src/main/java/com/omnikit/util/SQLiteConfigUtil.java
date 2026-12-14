@@ -1,13 +1,17 @@
 package com.omnikit.util;
 
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.omnikit.model.AiEnvConfig;
 import com.omnikit.model.DataSource;
 import com.omnikit.model.DbType;
+import com.omnikit.model.FilterCondition;
 import com.omnikit.model.GitLabAuthConfig;
 import com.omnikit.model.KafkaConnection;
 import com.omnikit.model.KafkaTopic;
 import com.omnikit.model.ProgramConfig;
 import com.omnikit.model.Script;
+import com.omnikit.model.SyncTemplate;
 import java.io.File;
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -17,9 +21,12 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.sql.Timestamp;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.sqlite.SQLiteException;
 
 /**
  * SQLite 本地持久化工具类（单例模式） 负责数据库与数据表的自动初始化，以及数据源配置的增删改查
@@ -33,6 +40,15 @@ public class SQLiteConfigUtil {
     private static final String DB_URL;
     
     private static final String GITHUB_PAT_PREFIX = "github_pat_";
+    
+    /** 同步配置（源数据筛选）读写等待锁的超时时间（毫秒）：并发保存时先让 SQLite 等待，而不是立即抛 SQLITE_BUSY */
+    private static final int LOCAL_DB_BUSY_TIMEOUT_MS = 5000;
+    
+    /** 同步配置读写的最大尝试次数（含首次），仅在锁冲突时重试 */
+    private static final int LOCAL_DB_MAX_ATTEMPTS = 3;
+    
+    /** 锁冲突重试的退避基数（毫秒），按已尝试次数线性放大 */
+    private static final long LOCAL_DB_RETRY_BACKOFF_MS = 80L;
     
     static {
         File dataDir = getDataDir();
@@ -190,6 +206,47 @@ public class SQLiteConfigUtil {
             );
             """;
 
+    // 同步源数据筛选表：只需源侧作用域（筛选只决定读取哪些行），同样跨会话保留
+    // filter_json 存可视化条件的 JSON（当前写入口）；filter_sql 仅为兼容上一版手写条件保留，新写入置空
+    // config_name 是该表配置的名称（开箱默认为表名，可由用户改名；空值读取时回落为表名）
+    private static final String CREATE_SYNC_TABLE_FILTER_TABLE_SQL = """
+            CREATE TABLE IF NOT EXISTS sync_table_filter (
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                source_name   VARCHAR(64)  NOT NULL,
+                source_db     VARCHAR(64)  NOT NULL DEFAULT '',
+                source_schema VARCHAR(64)  NOT NULL DEFAULT '',
+                source_table  VARCHAR(128) NOT NULL,
+                filter_sql    TEXT         NOT NULL DEFAULT '',
+                filter_json   TEXT         NOT NULL DEFAULT '',
+                config_name   VARCHAR(128) NOT NULL DEFAULT '',
+                update_time   TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(source_name, source_db, source_schema, source_table)
+            );
+            """;
+    
+    // 同步模板表：一份命名模板 = 备注 + 源/目标数据源与库、模式 + 表清单 + 三项规则（清空目标表 / 忽略自增ID / 源数据条件筛选）
+    // tables_json 存表名数组；filter_json 存“表名 → 条件列表”的 JSON（即使当时未勾选筛选也保存，便于下次直接启用）
+    private static final String CREATE_SYNC_TEMPLATE_TABLE_SQL = """
+            CREATE TABLE IF NOT EXISTS sync_template (
+                id               INTEGER PRIMARY KEY AUTOINCREMENT,
+                template_name    VARCHAR(128) NOT NULL,
+                remark           VARCHAR(256) NOT NULL DEFAULT '',
+                source_name      VARCHAR(64)  NOT NULL,
+                source_db        VARCHAR(64)  NOT NULL DEFAULT '',
+                source_schema    VARCHAR(64)  NOT NULL DEFAULT '',
+                target_name      VARCHAR(64)  NOT NULL,
+                target_db        VARCHAR(64)  NOT NULL DEFAULT '',
+                target_schema    VARCHAR(64)  NOT NULL DEFAULT '',
+                tables_json      TEXT         NOT NULL DEFAULT '[]',
+                truncate_flag    INTEGER      NOT NULL DEFAULT 0,
+                ignore_auto_flag INTEGER      NOT NULL DEFAULT 0,
+                filter_flag      INTEGER      NOT NULL DEFAULT 0,
+                filter_json      TEXT         NOT NULL DEFAULT '{}',
+                update_time      TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(template_name)
+            );
+            """;
+    
     // 通用键值配置表（如更新检查间隔、上次检查时间等）
     private static final String CREATE_APP_CONFIG_TABLE_SQL = """
             CREATE TABLE IF NOT EXISTS app_config (
@@ -226,6 +283,10 @@ public class SQLiteConfigUtil {
                 stmt.execute(CREATE_APP_CONFIG_TABLE_SQL);
                 stmt.execute(CREATE_KAFKA_CONNECTION_TABLE_SQL);
                 stmt.execute(CREATE_KAFKA_TOPIC_TABLE_SQL);
+                stmt.execute(CREATE_SYNC_TABLE_FILTER_TABLE_SQL);
+                stmt.execute(CREATE_SYNC_TEMPLATE_TABLE_SQL);
+                ensureSyncTableFilterColumns(stmt);
+                ensureSyncTemplateColumns(stmt);
                 ensureAiEnvConfigColumns(stmt);
                 ensureScriptConfigColumns(stmt);
                 ensureProgramConfigColumns(stmt);
@@ -1074,10 +1135,525 @@ public class SQLiteConfigUtil {
         return null;
     }
     
+    // ────────── 本地库锁冲突重试（源数据筛选读写使用） ──────────
+    
+    /**
+     * 是否为可重试的 SQLite 锁冲突：BUSY / LOCKED 系列错误码；驱动未给出错误码时按消息兼容判断
+     */
+    private static boolean isSqliteBusyError(SQLException e) {
+        if (e instanceof SQLiteException sqliteError) {
+            String code = sqliteError.getResultCode().name();
+            return code.startsWith("SQLITE_BUSY") || code.startsWith("SQLITE_LOCKED");
+        }
+        String message = e.getMessage();
+        return message != null
+                && (message.contains("SQLITE_BUSY") || message.contains("SQLITE_LOCKED") || message.contains("database is locked"));
+    }
+    
+    /**
+     * 锁冲突重试前的短暂退避，返回 false 表示线程被中断、不再重试
+     */
+    private static boolean sleepBeforeRetry(int attempt) {
+        try {
+            Thread.sleep(LOCAL_DB_RETRY_BACKOFF_MS * attempt);
+            return true;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            logger.warn("[SQLite] 同步配置重试等待被中断，停止重试");
+            return false;
+        }
+    }
+    
+    /**
+     * 作用域字段归一化：null / 空白统一为空串，保证 MySQL（无 schema）与界面未选中的键一致
+     */
+    private static String normalizeScopeValue(String value) {
+        return value == null ? "" : value.trim();
+    }
+    
+    // ────────── 同步源数据筛选 CRUD ──────────
+    
+    /**
+     * 加载指定作用域（源数据源 / 库 / schema）下全部表的筛选条件，键为表名。
+     * 优先解析 filter_json；上一版只写了手写条件的旧行包装为一条原始条件，保证升级后不丢配置。
+     * 遇到锁冲突时先按 busy_timeout 等待，超时后再短退避重试。
+     * 读取失败返回 null（而非空 Map），调用方应阻止本次同步，避免把“读取失败”当成“无筛选”而同步全量数据
+     */
+    public Map<String, List<FilterCondition>> loadTableFilters(String sourceName, String sourceDb, String sourceSchema) {
+        if (sourceName == null) {
+            logger.warn("[SQLite] 加载源数据筛选缺少作用域数据源");
+            return null;
+        }
+        String sql = "SELECT source_table, filter_sql, filter_json FROM sync_table_filter"
+                + " WHERE source_name = ? AND source_db = ? AND source_schema = ? ORDER BY source_table ASC";
+        for (int attempt = 1; attempt <= LOCAL_DB_MAX_ATTEMPTS; attempt++) {
+            try (Connection conn = getBusyTimeoutConnection();
+                    PreparedStatement ps = conn.prepareStatement(sql)) {
+                Map<String, List<FilterCondition>> filters = new LinkedHashMap<>();
+                ps.setString(1, sourceName);
+                ps.setString(2, normalizeScopeValue(sourceDb));
+                ps.setString(3, normalizeScopeValue(sourceSchema));
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        String table = rs.getString("source_table");
+                        List<FilterCondition> conditions = SourceFilterUtil.fromJson(rs.getString("filter_json"));
+                        if (conditions == null) {
+                            logger.warn("[SQLite] 表 {} 的筛选条件 JSON 解析失败，尝试使用旧的手写条件", table);
+                        }
+                        if (conditions == null || conditions.isEmpty()) {
+                            String legacySql = rs.getString("filter_sql");
+                            if (legacySql != null && !legacySql.isBlank()) {
+                                conditions = new ArrayList<>();
+                                conditions.add(FilterCondition.rawOf(legacySql));
+                            }
+                        }
+                        if (conditions != null && !conditions.isEmpty()) {
+                            filters.put(table, conditions);
+                        }
+                    }
+                }
+                return filters;
+            } catch (SQLException e) {
+                if (attempt < LOCAL_DB_MAX_ATTEMPTS && isSqliteBusyError(e) && sleepBeforeRetry(attempt)) {
+                    logger.warn("[SQLite] 加载源数据筛选遇到锁冲突，第 {}/{} 次重试", attempt, LOCAL_DB_MAX_ATTEMPTS);
+                    continue;
+                }
+                logger.error("[SQLite] 加载源数据筛选失败", e);
+                return null;
+            }
+        }
+        return null;
+    }
+    
+    /**
+     * 读取单张表已保存的筛选条件（配置下拉里选中的那一份）：无配置返回空列表，读取失败返回 null。
+     * 与全量加载一致，优先解析 filter_json，旧的手写条件包装为一条原始条件
+     */
+    public List<FilterCondition> loadTableFilter(String sourceName, String sourceDb, String sourceSchema, String table) {
+        if (sourceName == null || table == null) {
+            return new ArrayList<>();
+        }
+        String sql = "SELECT filter_sql, filter_json FROM sync_table_filter WHERE source_name = ? AND source_db = ?"
+                + " AND source_schema = ? AND source_table = ?";
+        for (int attempt = 1; attempt <= LOCAL_DB_MAX_ATTEMPTS; attempt++) {
+            try (Connection conn = getBusyTimeoutConnection();
+                    PreparedStatement ps = conn.prepareStatement(sql)) {
+                ps.setString(1, sourceName);
+                ps.setString(2, normalizeScopeValue(sourceDb));
+                ps.setString(3, normalizeScopeValue(sourceSchema));
+                ps.setString(4, table);
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (!rs.next()) {
+                        return new ArrayList<>();
+                    }
+                    List<FilterCondition> conditions = SourceFilterUtil.fromJson(rs.getString("filter_json"));
+                    if (conditions == null || conditions.isEmpty()) {
+                        String legacySql = rs.getString("filter_sql");
+                        if (legacySql != null && !legacySql.isBlank()) {
+                            conditions = new ArrayList<>();
+                            conditions.add(FilterCondition.rawOf(legacySql));
+                        }
+                    }
+                    return conditions == null ? new ArrayList<>() : conditions;
+                }
+            } catch (SQLException e) {
+                if (attempt < LOCAL_DB_MAX_ATTEMPTS && isSqliteBusyError(e) && sleepBeforeRetry(attempt)) {
+                    logger.warn("[SQLite] 读取单表筛选遇到锁冲突，第 {}/{} 次重试", attempt, LOCAL_DB_MAX_ATTEMPTS);
+                    continue;
+                }
+                logger.error("[SQLite] 读取单表筛选失败: {}", table, e);
+                return null;
+            }
+        }
+        return null;
+    }
+    
+    /**
+     * 覆盖保存指定作用域下的表筛选条件（表名 → 可视化条件）：先清空该作用域旧记录再写入，同一事务内完成。
+     * 条件序列化为 JSON 存入 filter_json；filter_sql 仅为兼容旧表结构保留，新写入置空
+     */
+    public boolean saveTableFilters(String sourceName, String sourceDb, String sourceSchema, Map<String, List<FilterCondition>> filters) {
+        if (sourceName == null) {
+            logger.warn("[SQLite] 保存源数据筛选缺少作用域数据源");
+            return false;
+        }
+        String deleteSql = "DELETE FROM sync_table_filter WHERE source_name = ? AND source_db = ? AND source_schema = ?";
+        String insertSql = "INSERT INTO sync_table_filter (source_name, source_db, source_schema, source_table, filter_sql, filter_json)"
+                + " VALUES (?, ?, ?, ?, '', ?)";
+        String db = normalizeScopeValue(sourceDb);
+        String schema = normalizeScopeValue(sourceSchema);
+        for (int attempt = 1; attempt <= LOCAL_DB_MAX_ATTEMPTS; attempt++) {
+            try (Connection conn = getBusyTimeoutConnection()) {
+                conn.setAutoCommit(false);
+                try (PreparedStatement del = conn.prepareStatement(deleteSql)) {
+                    del.setString(1, sourceName);
+                    del.setString(2, db);
+                    del.setString(3, schema);
+                    del.executeUpdate();
+                    if (filters != null && !filters.isEmpty()) {
+                        try (PreparedStatement ins = conn.prepareStatement(insertSql)) {
+                            for (Map.Entry<String, List<FilterCondition>> entry : filters.entrySet()) {
+                                // 空条件不落库：无条件的表本来就不该占据一行
+                                if (entry.getValue() == null || entry.getValue().isEmpty()) {
+                                    continue;
+                                }
+                                ins.setString(1, sourceName);
+                                ins.setString(2, db);
+                                ins.setString(3, schema);
+                                ins.setString(4, entry.getKey());
+                                ins.setString(5, SourceFilterUtil.toJson(entry.getValue()));
+                                ins.addBatch();
+                            }
+                            ins.executeBatch();
+                        }
+                    }
+                    conn.commit();
+                    return true;
+                } catch (SQLException e) {
+                    try {
+                        conn.rollback();
+                    } catch (SQLException rollbackError) {
+                        logger.warn("[SQLite] 源数据筛选事务回滚失败", rollbackError);
+                    }
+                    throw e;
+                }
+            } catch (SQLException e) {
+                if (attempt < LOCAL_DB_MAX_ATTEMPTS && isSqliteBusyError(e) && sleepBeforeRetry(attempt)) {
+                    logger.warn("[SQLite] 保存源数据筛选遇到锁冲突，第 {}/{} 次重试", attempt, LOCAL_DB_MAX_ATTEMPTS);
+                    continue;
+                }
+                logger.error("[SQLite] 保存源数据筛选失败", e);
+                return false;
+            }
+        }
+        return false;
+    }
+    
+    /**
+     * 读取指定作用域下每张表已保存配置的名称（表名 → 配置名）；名称为空的历史数据回落为表名。
+     * 配置名只影响界面显示，读取失败返回已读到的部分（不阻断同步）
+     */
+    public Map<String, String> loadTableFilterNames(String sourceName, String sourceDb, String sourceSchema) {
+        Map<String, String> names = new LinkedHashMap<>();
+        if (sourceName == null) {
+            return names;
+        }
+        String sql = "SELECT source_table, config_name FROM sync_table_filter"
+                + " WHERE source_name = ? AND source_db = ? AND source_schema = ? ORDER BY source_table ASC";
+        for (int attempt = 1; attempt <= LOCAL_DB_MAX_ATTEMPTS; attempt++) {
+            try (Connection conn = getBusyTimeoutConnection();
+                    PreparedStatement ps = conn.prepareStatement(sql)) {
+                ps.setString(1, sourceName);
+                ps.setString(2, normalizeScopeValue(sourceDb));
+                ps.setString(3, normalizeScopeValue(sourceSchema));
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        String table = rs.getString("source_table");
+                        String name = rs.getString("config_name");
+                        names.put(table, name == null || name.isBlank() ? table : name.trim());
+                    }
+                }
+                return names;
+            } catch (SQLException e) {
+                if (attempt < LOCAL_DB_MAX_ATTEMPTS && isSqliteBusyError(e) && sleepBeforeRetry(attempt)) {
+                    logger.warn("[SQLite] 读取筛选配置名遇到锁冲突，第 {}/{} 次重试", attempt, LOCAL_DB_MAX_ATTEMPTS);
+                    continue;
+                }
+                logger.error("[SQLite] 读取筛选配置名失败", e);
+                return names;
+            }
+        }
+        return names;
+    }
+    
+    /**
+     * 保存单张表的筛选配置（覆盖该表旧配置）：同一事务内删除该表旧行再写入。
+     * 配置名留空时默认用表名；条件为空等同于删除该表配置
+     */
+    public boolean saveTableFilter(String sourceName, String sourceDb, String sourceSchema, String table, String configName,
+            List<FilterCondition> conditions) {
+        if (sourceName == null || table == null) {
+            logger.warn("[SQLite] 保存源数据筛选缺少作用域数据源或表名");
+            return false;
+        }
+        if (conditions == null || conditions.isEmpty()) {
+            return deleteTableFilter(sourceName, sourceDb, sourceSchema, table);
+        }
+        String name = configName == null ? "" : configName.trim();
+        if (name.isEmpty()) {
+            name = table;
+        }
+        String deleteSql = "DELETE FROM sync_table_filter WHERE source_name = ? AND source_db = ? AND source_schema = ?"
+                + " AND source_table = ?";
+        String insertSql = "INSERT INTO sync_table_filter (source_name, source_db, source_schema, source_table, filter_sql, filter_json,"
+                + " config_name, update_time) VALUES (?, ?, ?, ?, '', ?, ?, CURRENT_TIMESTAMP)";
+        String db = normalizeScopeValue(sourceDb);
+        String schema = normalizeScopeValue(sourceSchema);
+        for (int attempt = 1; attempt <= LOCAL_DB_MAX_ATTEMPTS; attempt++) {
+            try (Connection conn = getBusyTimeoutConnection()) {
+                conn.setAutoCommit(false);
+                try (PreparedStatement del = conn.prepareStatement(deleteSql)) {
+                    del.setString(1, sourceName);
+                    del.setString(2, db);
+                    del.setString(3, schema);
+                    del.setString(4, table);
+                    del.executeUpdate();
+                    try (PreparedStatement ins = conn.prepareStatement(insertSql)) {
+                        ins.setString(1, sourceName);
+                        ins.setString(2, db);
+                        ins.setString(3, schema);
+                        ins.setString(4, table);
+                        ins.setString(5, SourceFilterUtil.toJson(conditions));
+                        ins.setString(6, name);
+                        ins.executeUpdate();
+                    }
+                    conn.commit();
+                    return true;
+                } catch (SQLException e) {
+                    try {
+                        conn.rollback();
+                    } catch (SQLException rollbackError) {
+                        logger.warn("[SQLite] 源数据筛选事务回滚失败", rollbackError);
+                    }
+                    throw e;
+                }
+            } catch (SQLException e) {
+                if (attempt < LOCAL_DB_MAX_ATTEMPTS && isSqliteBusyError(e) && sleepBeforeRetry(attempt)) {
+                    logger.warn("[SQLite] 保存单表筛选遇到锁冲突，第 {}/{} 次重试", attempt, LOCAL_DB_MAX_ATTEMPTS);
+                    continue;
+                }
+                logger.error("[SQLite] 保存单表筛选失败: {}", table, e);
+                return false;
+            }
+        }
+        return false;
+    }
+    
+    /**
+     * 删除单张表的筛选配置（没有该表配置时视为成功）
+     */
+    public boolean deleteTableFilter(String sourceName, String sourceDb, String sourceSchema, String table) {
+        if (sourceName == null || table == null) {
+            return false;
+        }
+        String sql = "DELETE FROM sync_table_filter WHERE source_name = ? AND source_db = ? AND source_schema = ?"
+                + " AND source_table = ?";
+        for (int attempt = 1; attempt <= LOCAL_DB_MAX_ATTEMPTS; attempt++) {
+            try (Connection conn = getBusyTimeoutConnection();
+                    PreparedStatement ps = conn.prepareStatement(sql)) {
+                ps.setString(1, sourceName);
+                ps.setString(2, normalizeScopeValue(sourceDb));
+                ps.setString(3, normalizeScopeValue(sourceSchema));
+                ps.setString(4, table);
+                ps.executeUpdate();
+                return true;
+            } catch (SQLException e) {
+                if (attempt < LOCAL_DB_MAX_ATTEMPTS && isSqliteBusyError(e) && sleepBeforeRetry(attempt)) {
+                    logger.warn("[SQLite] 删除筛选配置遇到锁冲突，第 {}/{} 次重试", attempt, LOCAL_DB_MAX_ATTEMPTS);
+                    continue;
+                }
+                logger.error("[SQLite] 删除筛选配置失败: {}", table, e);
+                return false;
+            }
+        }
+        return false;
+    }
+    
+    // ────────── 同步模板 ──────────
+    
+    /** 模板表名 / 筛选条件 JSON 的序列化器 */
+    private static final ObjectMapper TEMPLATE_MAPPER = new ObjectMapper();
+    
+    /**
+     * 读取全部已保存的同步模板（名称 → 模板，按更新时间倒序）；读取失败返回已读到的部分，不阻断同步
+     */
+    public Map<String, SyncTemplate> loadSyncTemplates() {
+        Map<String, SyncTemplate> templates = new LinkedHashMap<>();
+        String sql = "SELECT template_name, remark, source_name, source_db, source_schema, target_name, target_db, target_schema,"
+                + " tables_json, truncate_flag, ignore_auto_flag, filter_flag, filter_json FROM sync_template"
+                + " ORDER BY update_time DESC, template_name ASC";
+        for (int attempt = 1; attempt <= LOCAL_DB_MAX_ATTEMPTS; attempt++) {
+            try (Connection conn = getBusyTimeoutConnection();
+                    PreparedStatement ps = conn.prepareStatement(sql);
+                    ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    String name = rs.getString("template_name");
+                    if (name == null || name.isBlank()) {
+                        continue;
+                    }
+                    SyncTemplate template = new SyncTemplate(name.trim(), rs.getString("remark"), rs.getString("source_name"),
+                            rs.getString("source_db"), rs.getString("source_schema"), rs.getString("target_name"), rs.getString("target_db"),
+                            rs.getString("target_schema"), parseTemplateTables(rs.getString("tables_json")),
+                            rs.getInt("truncate_flag") != 0, rs.getInt("ignore_auto_flag") != 0, rs.getInt("filter_flag") != 0,
+                            SourceFilterUtil.fromJsonMap(rs.getString("filter_json")));
+                    templates.put(template.getName(), template);
+                }
+                return templates;
+            } catch (SQLException e) {
+                if (attempt < LOCAL_DB_MAX_ATTEMPTS && isSqliteBusyError(e) && sleepBeforeRetry(attempt)) {
+                    logger.warn("[SQLite] 读取同步模板遇到锁冲突，第 {}/{} 次重试", attempt, LOCAL_DB_MAX_ATTEMPTS);
+                    continue;
+                }
+                logger.error("[SQLite] 读取同步模板失败", e);
+                return templates;
+            }
+        }
+        return templates;
+    }
+    
+    /**
+     * 保存（覆盖）一份同步模板：同一事务内先删同名旧行再写入；名称 / 源数据源 / 目标数据源缺失时不保存
+     */
+    public boolean saveSyncTemplate(SyncTemplate template) {
+        if (template == null) {
+            logger.warn("[SQLite] 保存同步模板缺少模板内容");
+            return false;
+        }
+        String name = template.getName() == null ? "" : template.getName().trim();
+        if (name.isEmpty()) {
+            logger.warn("[SQLite] 保存同步模板缺少模板名称");
+            return false;
+        }
+        String sourceName = normalizeScopeValue(template.getSourceName());
+        String targetName = normalizeScopeValue(template.getTargetName());
+        if (sourceName.isEmpty() || targetName.isEmpty()) {
+            logger.warn("[SQLite] 保存同步模板缺少源数据源或目标数据源: {}", name);
+            return false;
+        }
+        String deleteSql = "DELETE FROM sync_template WHERE template_name = ?";
+        String insertSql = "INSERT INTO sync_template (template_name, remark, source_name, source_db, source_schema, target_name,"
+                + " target_db, target_schema, tables_json, truncate_flag, ignore_auto_flag, filter_flag, filter_json, update_time)"
+                + " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)";
+        for (int attempt = 1; attempt <= LOCAL_DB_MAX_ATTEMPTS; attempt++) {
+            try (Connection conn = getBusyTimeoutConnection()) {
+                conn.setAutoCommit(false);
+                try (PreparedStatement del = conn.prepareStatement(deleteSql)) {
+                    del.setString(1, name);
+                    del.executeUpdate();
+                    try (PreparedStatement ins = conn.prepareStatement(insertSql)) {
+                        ins.setString(1, name);
+                        ins.setString(2, normalizeScopeValue(template.getRemark()));
+                        ins.setString(3, sourceName);
+                        ins.setString(4, normalizeScopeValue(template.getSourceDb()));
+                        ins.setString(5, normalizeScopeValue(template.getSourceSchema()));
+                        ins.setString(6, targetName);
+                        ins.setString(7, normalizeScopeValue(template.getTargetDb()));
+                        ins.setString(8, normalizeScopeValue(template.getTargetSchema()));
+                        ins.setString(9, writeTemplateTables(template.getTables()));
+                        ins.setInt(10, template.isTruncateBeforeSync() ? 1 : 0);
+                        ins.setInt(11, template.isIgnoreAutoIncrement() ? 1 : 0);
+                        ins.setInt(12, template.isFilterEnabled() ? 1 : 0);
+                        ins.setString(13, SourceFilterUtil.toJsonMap(template.getFilters()));
+                        ins.executeUpdate();
+                    }
+                    conn.commit();
+                    return true;
+                } catch (SQLException e) {
+                    try {
+                        conn.rollback();
+                    } catch (SQLException rollbackError) {
+                        logger.warn("[SQLite] 同步模板事务回滚失败", rollbackError);
+                    }
+                    throw e;
+                }
+            } catch (SQLException e) {
+                if (attempt < LOCAL_DB_MAX_ATTEMPTS && isSqliteBusyError(e) && sleepBeforeRetry(attempt)) {
+                    logger.warn("[SQLite] 保存同步模板遇到锁冲突，第 {}/{} 次重试", attempt, LOCAL_DB_MAX_ATTEMPTS);
+                    continue;
+                }
+                logger.error("[SQLite] 保存同步模板失败: {}", name, e);
+                return false;
+            }
+        }
+        return false;
+    }
+    
+    /**
+     * 删除一份同步模板（没有该模板时视为成功）
+     */
+    public boolean deleteSyncTemplate(String templateName) {
+        if (templateName == null || templateName.isBlank()) {
+            return false;
+        }
+        String sql = "DELETE FROM sync_template WHERE template_name = ?";
+        for (int attempt = 1; attempt <= LOCAL_DB_MAX_ATTEMPTS; attempt++) {
+            try (Connection conn = getBusyTimeoutConnection();
+                    PreparedStatement ps = conn.prepareStatement(sql)) {
+                ps.setString(1, templateName.trim());
+                ps.executeUpdate();
+                return true;
+            } catch (SQLException e) {
+                if (attempt < LOCAL_DB_MAX_ATTEMPTS && isSqliteBusyError(e) && sleepBeforeRetry(attempt)) {
+                    logger.warn("[SQLite] 删除同步模板遇到锁冲突，第 {}/{} 次重试", attempt, LOCAL_DB_MAX_ATTEMPTS);
+                    continue;
+                }
+                logger.error("[SQLite] 删除同步模板失败: {}", templateName, e);
+                return false;
+            }
+        }
+        return false;
+    }
+    
+    /**
+     * 序列化模板表清单；失败时退化为空数组
+     */
+    private static String writeTemplateTables(List<String> tables) {
+        try {
+            return TEMPLATE_MAPPER.writeValueAsString(tables == null ? List.of() : tables);
+        } catch (Exception e) {
+            return "[]";
+        }
+    }
+    
+    /**
+     * 反序列化模板表清单；空值或损坏时返回空列表
+     */
+    private static List<String> parseTemplateTables(String json) {
+        if (json == null || json.isBlank()) {
+            return new ArrayList<>();
+        }
+        try {
+            List<String> tables = TEMPLATE_MAPPER.readValue(json, new TypeReference<List<String>>() {
+            });
+            return tables == null ? new ArrayList<>() : tables;
+        } catch (Exception e) {
+            return new ArrayList<>();
+        }
+    }
+    
     // ────────── 私有方法 ──────────
     
     private Connection getConnection() throws SQLException {
         return DriverManager.getConnection(DB_URL);
+    }
+    
+    /**
+     * 同步配置（源数据筛选）专用连接：连接级 busy_timeout，让并发读写先等待锁而不是立即抛 SQLITE_BUSY
+     */
+    private Connection getBusyTimeoutConnection() throws SQLException {
+        Connection conn = DriverManager.getConnection(DB_URL);
+        try (Statement stmt = conn.createStatement()) {
+            stmt.execute("PRAGMA busy_timeout = " + LOCAL_DB_BUSY_TIMEOUT_MS);
+        } catch (SQLException e) {
+            conn.close();
+            throw e;
+        }
+        return conn;
+    }
+    
+    /**
+     * 兼容旧库：sync_table_filter 缺少 filter_json / config_name 列时补齐（上一版只存手写 SQL，也没有配置名）
+     */
+    private void ensureSyncTableFilterColumns(Statement stmt) throws SQLException {
+        addColumnIfAbsent(stmt, "sync_table_filter", "filter_json", "TEXT NOT NULL DEFAULT ''");
+        addColumnIfAbsent(stmt, "sync_table_filter", "config_name", "VARCHAR(128) NOT NULL DEFAULT ''");
+    }
+    
+    /**
+     * 兼容旧库：sync_template 缺少备注列时补齐（旧库模板备注默认为空串）
+     */
+    private void ensureSyncTemplateColumns(Statement stmt) throws SQLException {
+        addColumnIfAbsent(stmt, "sync_template", "remark", "VARCHAR(256) NOT NULL DEFAULT ''");
     }
     
     /**
