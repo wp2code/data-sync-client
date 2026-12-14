@@ -161,6 +161,15 @@ class UpdateServiceUpgradeTest {
         return server.baseUrl() + "/OmniKit.exe";
     }
 
+    /** 断言进度单调递增且最终到达 100（真实进度的报告次数取决于响应数据分块） */
+    private static void assertProgressMonotonicTo100(List<Integer> progress) {
+        assertFalse(progress.isEmpty(), "应报告下载进度");
+        assertEquals(100, progress.get(progress.size() - 1), "最终进度应为 100");
+        for (int i = 1; i < progress.size(); i++) {
+            assertTrue(progress.get(i) >= progress.get(i - 1), "进度不应倒退: " + progress);
+        }
+    }
+
     /** 在 {@link #tempDir} 中创建名为 OmniKit.exe 的假 exe 并返回其路径 */
     private Path createFakeExe(byte[] content) throws IOException {
         Path exe = tempDir.resolve(UpdateService.EXE_NAME);
@@ -205,7 +214,7 @@ class UpdateServiceUpgradeTest {
     class DownloadReplace {
 
         @Test
-        @DisplayName("成功下载：progress 触发 90 与 100，.new 已清理，.old 保留，exe 被替换为新内容")
+        @DisplayName("成功下载：进度单调递增至 100，.new 已清理，.old 保留，exe 被替换为新内容")
         void successfulDownloadReplacesExe() throws Exception {
             byte[] oldContent = "OLD_VERSION_1_1_1".getBytes(StandardCharsets.UTF_8);
             byte[] newPayload = "NEW_VERSION_1_1_3_OK".getBytes(StandardCharsets.UTF_8);
@@ -220,7 +229,8 @@ class UpdateServiceUpgradeTest {
                         new UpdateService.UpdateInfo("v1.1.3", mockDownloadUrl(server), "", "release notes"),
                         progress::add);
 
-                assertEquals(List.of(90, 100), progress, "进度应仅触发 90 与 100 两个事件");
+                assertProgressMonotonicTo100(progress);
+                assertTrue(progress.contains(90), "应包含阶段完成进度 90");
                 assertFalse(Files.exists(tempDir.resolve(UpdateService.EXE_NAME + ".new")),
                         ".new 应被清理");
                 Path oldFile = tempDir.resolve(UpdateService.EXE_NAME + ".old");
@@ -661,6 +671,40 @@ class UpdateServiceUpgradeTest {
         }
 
         @Test
+        @DisplayName("diffLib：区分新增、内容变更、远端已移除的 jar，并识别仅新增场景")
+        void diffLibClassifiesChanges() throws Exception {
+            byte[] same = "same".getBytes(StandardCharsets.UTF_8);
+            byte[] oldContent = "old".getBytes(StandardCharsets.UTF_8);
+            byte[] changed = "changed".getBytes(StandardCharsets.UTF_8);
+            byte[] stale = "stale".getBytes(StandardCharsets.UTF_8);
+            byte[] added = "new".getBytes(StandardCharsets.UTF_8);
+            Files.createDirectories(libDir());
+            Files.write(libDir().resolve("same.jar"), same);
+            Files.write(libDir().resolve("changed.jar"), oldContent);
+            Files.write(libDir().resolve("stale.jar"), stale);
+
+            UpdateService.LibDiff diff = UpdateService.diffLib(libDir(), List.of(
+                    new UpdateService.LibEntry("same.jar", same.length, sha256Of(same)),
+                    new UpdateService.LibEntry("changed.jar", changed.length, sha256Of(changed)),
+                    new UpdateService.LibEntry("added.jar", added.length, sha256Of(added))));
+            assertEquals(List.of("added.jar"), diff.added());
+            assertEquals(List.of("changed.jar"), diff.changed());
+            assertEquals(List.of("stale.jar"), diff.removed());
+            assertFalse(diff.isEmpty());
+            assertFalse(diff.isAddOnly(), "存在变更与移除时不属于仅新增");
+
+            UpdateService.LibDiff addOnly = UpdateService.diffLib(libDir(), List.of(
+                    new UpdateService.LibEntry("same.jar", same.length, sha256Of(same)),
+                    new UpdateService.LibEntry("changed.jar", oldContent.length, sha256Of(oldContent)),
+                    new UpdateService.LibEntry("stale.jar", stale.length, sha256Of(stale)),
+                    new UpdateService.LibEntry("added.jar", added.length, sha256Of(added))));
+            assertTrue(addOnly.isAddOnly(), "仅新增 jar 时应识别为增量更新");
+            assertEquals(List.of("added.jar"), addOnly.added());
+            assertTrue(addOnly.changed().isEmpty());
+            assertTrue(addOnly.removed().isEmpty());
+        }
+
+        @Test
         @DisplayName("syncLibInPlace：覆盖同名 jar、新增 jar、删除多余 jar 并清理暂存目录")
         void syncInPlace() throws Exception {
             Files.createDirectories(libDir());
@@ -695,6 +739,20 @@ class UpdateServiceUpgradeTest {
         }
 
         @Test
+        @DisplayName("extractJars：可只解压指定名称的 jar（增量更新）")
+        void extractOnlyNamedJars() throws Exception {
+            byte[] zip = zipOf(Map.of(
+                    "a.jar", "a".getBytes(StandardCharsets.UTF_8),
+                    "b.jar", "b".getBytes(StandardCharsets.UTF_8)));
+            Path target = tempDir.resolve("extracted-named");
+            Files.createDirectories(target);
+
+            assertEquals(1, UpdateService.extractJars(zip, target, java.util.Set.of("b.jar")));
+            assertTrue(Files.isRegularFile(target.resolve("b.jar")));
+            assertFalse(Files.exists(target.resolve("a.jar")), "未指定的 jar 不应被解压");
+        }
+
+        @Test
         @DisplayName("performDownloadAndReplace：exe 与依赖库一并升级，进度为 90→95→100")
         void upgradesExeAndLib() throws Exception {
             Path exe = createFakeExe("OLD_EXE".getBytes(StandardCharsets.UTF_8));
@@ -719,7 +777,9 @@ class UpdateServiceUpgradeTest {
                         "exe 与 lib 均未占用时应就地完成");
             }
 
-            assertEquals(List.of(90, 95, 100), progress, "依赖库就绪时应额外触发 95");
+            assertProgressMonotonicTo100(progress);
+            assertTrue(progress.contains(90), "依赖库就绪时应报告 90");
+            assertTrue(progress.stream().anyMatch(p -> p >= 40 && p <= 85), "exe/依赖库下载应有中间进度");
             assertArrayEquals(newExe, Files.readAllBytes(exe));
             assertArrayEquals("new-a".getBytes(StandardCharsets.UTF_8), Files.readAllBytes(libDir().resolve("dep-a.jar")));
             assertArrayEquals("new-b".getBytes(StandardCharsets.UTF_8), Files.readAllBytes(libDir().resolve("dep-b.jar")));
@@ -744,6 +804,40 @@ class UpdateServiceUpgradeTest {
                 assertEquals(1, server.exchanges.size(), "依赖库无需升级时不应发起第二次下载");
             }
             assertArrayEquals(dep, Files.readAllBytes(libDir().resolve("dep-a.jar")));
+        }
+
+        @Test
+        @DisplayName("performDownloadAndReplace：仅有新增 jar 时只写入新增项，不覆盖/删除本地 jar")
+        void addOnlyUpdatesOnlyNewJars() throws Exception {
+            Path exe = createFakeExe("OLD_EXE".getBytes(StandardCharsets.UTF_8));
+            Files.createDirectories(libDir());
+            byte[] keep = "keep".getBytes(StandardCharsets.UTF_8);
+            byte[] stale = "stale".getBytes(StandardCharsets.UTF_8);
+            byte[] added = "added".getBytes(StandardCharsets.UTF_8);
+            Files.write(libDir().resolve("dep-a.jar"), keep);
+            Files.write(libDir().resolve("stale.jar"), stale);
+
+            Map<String, byte[]> jars = new LinkedHashMap<>();
+            jars.put("dep-a.jar", keep);
+            jars.put("stale.jar", stale);
+            jars.put("dep-b.jar", added);
+            byte[] libZip = zipOf(jars);
+
+            List<Integer> progress = new ArrayList<>();
+            try (MockServer server = new MockServer()) {
+                server.enqueueOk("NEW_EXE".getBytes(StandardCharsets.UTF_8));
+                server.enqueueOk(libZip);
+                UpdateService.UpdateInfo info = new UpdateService.UpdateInfo("v2.2.1", mockDownloadUrl(server), "", "notes",
+                        server.baseUrl() + "/" + UpdateService.LIB_ZIP_NAME, sha256Of(libZip), entriesOf(jars));
+                assertTrue(UpdateService.create().performDownloadAndReplace(exe, info, progress::add));
+            }
+
+            assertArrayEquals(keep, Files.readAllBytes(libDir().resolve("dep-a.jar")), "本地已有 jar 不应被覆盖");
+            assertArrayEquals(stale, Files.readAllBytes(libDir().resolve("stale.jar")), "本地多余 jar 不应被删除");
+            assertArrayEquals(added, Files.readAllBytes(libDir().resolve("dep-b.jar")), "新增 jar 应写入 lib");
+            assertFalse(Files.exists(libStagingDir()), "暂存目录应被清理");
+            assertProgressMonotonicTo100(progress);
+            assertTrue(progress.contains(90), "依赖库就绪时应报告 90");
         }
 
         @Test

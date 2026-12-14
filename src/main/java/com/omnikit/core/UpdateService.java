@@ -9,6 +9,7 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -19,6 +20,8 @@ import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.Flow;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.IntConsumer;
 import java.util.stream.Stream;
 import java.util.zip.ZipEntry;
@@ -41,8 +44,9 @@ import java.util.zip.ZipInputStream;
  * <ol>
  *   <li>exe：Windows 允许重命名正在运行的 exe，故将旧 exe 改名为 .old、新 exe 就位；</li>
  *   <li>lib：用清单（jar 名称 + 大小 + SHA-256）与本地 {@code lib/} 逐文件比对，仅当依赖发生变化
- *       （新增依赖、依赖版本变化、依赖被移除）时才下载 {@code OmniKit-lib.zip}，解压后就地同步
- *       （覆盖/新增远端 jar、删除远端已移除的 jar）。JRE 目录保持不变、无需升级。</li>
+ *       （新增依赖、依赖版本变化、依赖被移除）时才下载 {@code OmniKit-lib.zip}。若差异只有新增 jar，
+ *       则只写入新增的 jar（不覆盖本地已有 jar、不删除多余 jar）；存在版本变化或移除时才全量同步。
+ *       JRE 目录保持不变、无需升级。</li>
  * </ol>
  *
  * <p>exe 与 jar 都可能被杀毒/安全软件或运行中的 JVM 占用：此时降级为延迟替换——启动分离的
@@ -131,10 +135,52 @@ public final class UpdateService {
     private static final long RETRY_BACKOFF_MS = 1_000;
     
     /**
+     * 下载进度分段（百分比）：
+     * <ul>
+     *   <li>有依赖库下载：exe 0-40%，依赖库 40-85%，解压完成 90%，替换完成 100%</li>
+     *   <li>仅 exe：exe 0-85%，替换完成 100%</li>
+     * </ul>
+     * 依赖库包通常远大于 exe，因此给它分配更大的进度区间，避免下载期间进度条长时间停滞。
+     */
+    private static final int PROGRESS_EXE_WITH_LIB_END = 40;
+    
+    private static final int PROGRESS_EXE_ONLY_END = 85;
+    
+    private static final int PROGRESS_LIB_END = 85;
+    
+    private static final int PROGRESS_STAGED_END = 90;
+    
+    /**
      * 依赖库清单条目：jar 名称、字节大小、SHA-256
      */
     public record LibEntry(String name, long size, String sha256) {
     
+    }
+    
+    /**
+     * 本地 lib 与远端清单的差异：新增 / 内容变更 / 远端已移除的 jar。
+     *
+     * @param added   远端有、本地缺失的 jar
+     * @param changed 本地有但大小或 SHA-256 不符的 jar
+     * @param removed 本地有、远端已移除的 jar
+     */
+    public record LibDiff(List<String> added, List<String> changed, List<String> removed) {
+        
+        public LibDiff {
+            added = added == null ? List.of() : List.copyOf(added);
+            changed = changed == null ? List.of() : List.copyOf(changed);
+            removed = removed == null ? List.of() : List.copyOf(removed);
+        }
+        
+        /** 本地与远端清单完全一致 */
+        public boolean isEmpty() {
+            return added.isEmpty() && changed.isEmpty() && removed.isEmpty();
+        }
+        
+        /** 仅有新增 jar：可只写入新增项，不覆盖本地已有 jar、不删除多余 jar */
+        public boolean isAddOnly() {
+            return !added.isEmpty() && changed.isEmpty() && removed.isEmpty();
+        }
     }
     
     /**
@@ -595,13 +641,14 @@ public final class UpdateService {
         Path libDir = dir.resolve(LIB_DIR_NAME);
         Path libStaging = dir.resolve(LIB_DIR_NAME + LIB_STAGING_SUFFIX);
 
-        // 1. 下载到内存字节数组：使用 BodyHandlers.ofByteArray 而非 ofInputStream，
-        //    可规避 publishing stream 在 HTTP/2 流中断 / 302 重定向场景下抛出
-        //    "java.io.IOException: closed" 的问题（GitHub 资产下载会触发跨域重定向）。
-        byte[] data = downloadBytes(info.url(), "下载新版本 exe");
-        if (progress != null) {
-            progress.accept(90); // 90%：已成功接收全部字节，提示用户已开始落盘
-        }
+        // 0. 预先分析依赖库差异：进度分段依赖本次是否需要下载依赖库
+        LibDiff diff = info.hasLibAsset() ? diffLib(libDir, info.libEntries()) : null;
+        boolean addOnly = diff != null && diff.isAddOnly();
+        boolean needLib = diff != null && !diff.isEmpty();
+        int exeEnd = needLib ? PROGRESS_EXE_WITH_LIB_END : PROGRESS_EXE_ONLY_END;
+
+        // 1. 下载 exe：按 Content-Length 报告真实进度（0 → exeEnd）
+        byte[] data = downloadBytes(info.url(), "下载新版本 exe", progress, 0, exeEnd);
         try {
             Files.write(newFile, data);
         } catch (java.io.IOException e) {
@@ -619,34 +666,42 @@ public final class UpdateService {
             }
         }
 
-        // 3. 依赖库：清单与本地 lib 逐文件比对，仅在依赖发生变化（新增/版本变化/移除）时才下载升级包，
-        //    先解压到 lib.new 暂存目录，全部校验通过后再同步，避免半成品污染 lib
+        // 3. 依赖库：真实进度 exeEnd → 85，解压完成 90；仅有新增 jar 时只写入新增项，
+        //    存在版本变化或移除时才全量同步；先解压到 lib.new 暂存目录，校验通过后再同步
         Path stagedLib = null;
-        if (info.hasLibAsset()) {
-            if (needsLibUpdate(libDir, info.libEntries())) {
-                try {
-                    stagedLib = downloadAndStageLib(dir, info, progress);
-                } catch (Exception e) {
-                    // 依赖库阶段失败则不再进入替换流程，清理已下载的 exe.new 与暂存目录，旧版本保持可用
-                    Files.deleteIfExists(newFile);
-                    deleteRecursively(libStaging);
-                    throw e;
-                }
+        if (needLib) {
+            if (addOnly) {
+                logUpdate("检测到 " + diff.added().size() + " 个新增 jar，本次仅更新新增 jar（不覆盖/删除已有 jar）："
+                        + String.join(", ", diff.added()));
             } else {
-                logUpdate("依赖库与远端清单一致，本次跳过依赖库升级");
+                logUpdate("依赖库发生变化（新增 " + diff.added().size() + " / 变更 " + diff.changed().size()
+                        + " / 移除 " + diff.removed().size() + "），本次全量同步");
+            }
+            try {
+                stagedLib = downloadAndStageLib(dir, info, progress, exeEnd, addOnly ? Set.copyOf(diff.added()) : null);
+            } catch (Exception e) {
+                // 依赖库阶段失败则不再进入替换流程，清理已下载的 exe.new 与暂存目录，旧版本保持可用
+                Files.deleteIfExists(newFile);
+                deleteRecursively(libStaging);
+                throw e;
             }
         } else {
-            logUpdate("本次 Release 未提供依赖库清单/升级包，仅升级 exe");
-        }
-        if (progress != null) {
-            progress.accept(100);
+            if (info.hasLibAsset()) {
+                logUpdate("依赖库与远端清单一致，本次跳过依赖库升级");
+            } else {
+                logUpdate("本次 Release 未提供依赖库清单/升级包，仅升级 exe");
+            }
+            if (progress != null) {
+                progress.accept(PROGRESS_STAGED_END);
+            }
         }
 
         // 4. 依赖库就地同步：先于 exe 替换，保证新 exe 启动时看到的已是新依赖；
-        //    jar 被运行中的 JVM 或安全软件占用则降级为：辅助进程在进程退出后完成 lib 同步 + exe 替换 + 重启
-        if (stagedLib != null && !syncLibInPlace(libDir, stagedLib)) {
+        //    增量模式下新增 jar 未被本地进程占用，不会删除已有 jar；全量模式 jar 被占用则降级为延迟同步
+        if (stagedLib != null && !syncLibInPlace(libDir, stagedLib, !addOnly)) {
             logUpdate("依赖库文件被占用，转为延迟升级：本进程退出后由辅助进程完成依赖库同步与重启");
-            scheduleDeferredSwap(dir, exe, newFile, oldFile, libStaging, info.libEntries().stream().map(LibEntry::name).toList());
+            scheduleDeferredSwap(dir, exe, newFile, oldFile, libStaging,
+                    addOnly ? diff.added() : info.libEntries().stream().map(LibEntry::name).toList(), !addOnly);
             return false;
         }
 
@@ -671,6 +726,9 @@ public final class UpdateService {
             Files.move(oldFile, exe, StandardCopyOption.REPLACE_EXISTING);
             throw e;
         }
+        if (progress != null) {
+            progress.accept(100);
+        }
         return true;
     }
 
@@ -682,12 +740,20 @@ public final class UpdateService {
      * @param what 日志中的动作描述
      */
     private byte[] downloadBytes(String url, String what) throws Exception {
+        return downloadBytes(url, what, null, 0, 100);
+    }
+    
+    /**
+     * 下载二进制资产到内存，并在接收过程中按 [fromPct, toPct] 区间报告真实下载进度。
+     */
+    private byte[] downloadBytes(String url, String what, IntConsumer progress, int fromPct, int toPct) throws Exception {
+        IntConsumer safeProgress = monotonicProgress(progress);
         Exception lastFailure = null;
         List<String> candidates = repoUrlCandidates(url);
         for (int i = 0; i < candidates.size(); i++) {
             String candidate = candidates.get(i);
             try {
-                return downloadBytesOnce(candidate, what);
+                return downloadBytesOnce(candidate, what, safeProgress, fromPct, toPct);
             } catch (Exception e) {
                 lastFailure = e;
                 if (i < candidates.size() - 1) {
@@ -695,16 +761,82 @@ public final class UpdateService {
                 }
             }
         }
-        throw lastFailure;
+        throw lastFailure != null ? lastFailure : new IllegalStateException(what + " 失败");
     }
-
+    
+    /**
+     * 包装进度回调：网络重试或切换候选地址时进度不倒退。
+     */
+    private static IntConsumer monotonicProgress(IntConsumer delegate) {
+        if (delegate == null) {
+            return null;
+        }
+        AtomicInteger max = new AtomicInteger(-1);
+        return value -> {
+            int prev;
+            while (value > (prev = max.get())) {
+                if (max.compareAndSet(prev, value)) {
+                    delegate.accept(value);
+                    break;
+                }
+            }
+        };
+    }
+    
+    /**
+     * 构造带进度回调的 byte[] BodyHandler：内部委托给 {@code ofByteArray}，保持 HTTP/2 重定向场景下
+     * 不出现 "IOException: closed" 的行为；在 {@code onNext} 中按 Content-Length 计算区间内百分比。
+     */
+    private static HttpResponse.BodyHandler<byte[]> progressBodyHandler(IntConsumer progress, int fromPct, int toPct) {
+        return responseInfo -> {
+            HttpResponse.BodySubscriber<byte[]> delegate = HttpResponse.BodySubscribers.ofByteArray();
+            long total = responseInfo.headers().firstValueAsLong("Content-Length").orElse(0L);
+            return new HttpResponse.BodySubscriber<byte[]>() {
+                
+                private long received;
+                
+                @Override
+                public java.util.concurrent.CompletionStage<byte[]> getBody() {
+                    return delegate.getBody();
+                }
+                
+                @Override
+                public void onSubscribe(Flow.Subscription subscription) {
+                    delegate.onSubscribe(subscription);
+                }
+                
+                @Override
+                public void onNext(List<ByteBuffer> item) {
+                    for (ByteBuffer buffer : item) {
+                        received += buffer.remaining();
+                    }
+                    delegate.onNext(item);
+                    if (progress != null && total > 0 && toPct > fromPct) {
+                        long scaled = (long) (toPct - fromPct) * received / total;
+                        progress.accept(fromPct + (int) Math.min(toPct - fromPct, scaled));
+                    }
+                }
+                
+                @Override
+                public void onError(Throwable throwable) {
+                    delegate.onError(throwable);
+                }
+                
+                @Override
+                public void onComplete() {
+                    delegate.onComplete();
+                }
+            };
+        };
+    }
+    
     /**
      * 单次下载：发送请求并校验状态码、响应体非空、Content-Length 一致
      */
-    private byte[] downloadBytesOnce(String url, String what) throws Exception {
+    private byte[] downloadBytesOnce(String url, String what, IntConsumer progress, int fromPct, int toPct) throws Exception {
         HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(url)).header("Accept", "application/octet-stream")
                 .header("User-Agent", "OmniKit-Updater");
-        HttpResponse<byte[]> response = sendWithRetry(builder, HttpResponse.BodyHandlers.ofByteArray(), DOWNLOAD_TIMEOUT, what);
+        HttpResponse<byte[]> response = sendWithRetry(builder, progressBodyHandler(progress, fromPct, toPct), DOWNLOAD_TIMEOUT, what);
         if (response.statusCode() != 200) {
             throw new IllegalStateException("下载失败，HTTP " + response.statusCode());
         }
@@ -722,54 +854,71 @@ public final class UpdateService {
     }
 
     /**
-     * 判断本地 lib 是否需要升级：远端清单中的 jar 缺失、大小或 SHA-256 不符，
-     * 或本地存在远端已移除的多余 jar。
+     * 比对本地 lib 与远端清单，分类出新增、内容变更与远端已移除的 jar。
      *
      * @param libDir 本地 lib 目录（可能不存在）
      * @param remote 远端依赖库清单
      */
-    static boolean needsLibUpdate(Path libDir, List<LibEntry> remote) {
+    static LibDiff diffLib(Path libDir, List<LibEntry> remote) {
         if (remote == null || remote.isEmpty()) {
-            return false;
+            return new LibDiff(List.of(), List.of(), List.of());
         }
+        List<String> added = new ArrayList<>();
+        List<String> changed = new ArrayList<>();
         Set<String> remoteNames = new HashSet<>();
         for (LibEntry entry : remote) {
+            if (!isSafeJarName(entry.name())) {
+                continue;
+            }
             remoteNames.add(entry.name());
             Path local = libDir.resolve(entry.name());
             if (!Files.isRegularFile(local)) {
-                return true;
+                added.add(entry.name());
+                continue;
             }
             try {
-                if (Files.size(local) != entry.size()) {
-                    return true;
-                }
-                if (!entry.sha256().isBlank() && !sha256Hex(local).equalsIgnoreCase(entry.sha256())) {
-                    return true;
+                if (Files.size(local) != entry.size()
+                        || (!entry.sha256().isBlank() && !sha256Hex(local).equalsIgnoreCase(entry.sha256()))) {
+                    changed.add(entry.name());
                 }
             } catch (Exception e) {
-                // 无法读取（被占用/权限）时按需要升级处理
-                return true;
+                // 无法读取（被占用/权限）时按内容变更处理，触发全量修复
+                changed.add(entry.name());
             }
         }
-        if (!Files.isDirectory(libDir)) {
-            return false;
+        List<String> removed = new ArrayList<>();
+        if (Files.isDirectory(libDir)) {
+            try (Stream<Path> stream = Files.list(libDir)) {
+                stream.map(path -> path.getFileName().toString())
+                        .filter(UpdateService::isSafeJarName)
+                        .filter(name -> !remoteNames.contains(name))
+                        .forEach(removed::add);
+            } catch (java.io.IOException e) {
+                // 无法列举时忽略，按无移除处理
+            }
         }
-        try (Stream<Path> stream = Files.list(libDir)) {
-            return stream.map(path -> path.getFileName().toString()).anyMatch(name -> isSafeJarName(name) && !remoteNames.contains(name));
-        } catch (java.io.IOException e) {
-            return false;
-        }
+        return new LibDiff(added, changed, removed);
+    }
+    
+    /**
+     * 判断本地 lib 是否需要升级：远端清单中的 jar 缺失、大小或 SHA-256 不符，
+     * 或本地存在远端已移除的多余 jar。
+     */
+    static boolean needsLibUpdate(Path libDir, List<LibEntry> remote) {
+        return !diffLib(libDir, remote).isEmpty();
     }
 
     /**
-     * 下载依赖库升级包、校验 SHA-256 并解压到暂存目录 {@code lib.new}。
+     * 下载依赖库升级包、校验 SHA-256 并解压到暂存目录 {@code lib.new}，下载过程报告真实进度。
      *
-     * @return 暂存目录（已包含全部待同步 jar）
+     * @param fromPct  下载进度区间起点（通常为 exe 下载终点）
+     * @param onlyJars 仅解压这些 jar（增量更新时为新增 jar 名）；为 null 时解压全部
+     * @return 暂存目录（已包含本次待同步 jar）
      */
-    Path downloadAndStageLib(Path dir, UpdateInfo info, IntConsumer progress) throws Exception {
+    Path downloadAndStageLib(Path dir, UpdateInfo info, IntConsumer progress, int fromPct, Set<String> onlyJars) throws Exception {
         Path staging = dir.resolve(LIB_DIR_NAME + LIB_STAGING_SUFFIX);
         deleteRecursively(staging);
-        byte[] data = downloadBytes(info.libUrl(), "下载依赖库升级包");
+        byte[] data = downloadBytes(info.libUrl(), "下载依赖库升级包", progress, fromPct, PROGRESS_LIB_END);
         if (!info.libSha256().isBlank()) {
             String actual = sha256Hex(data);
             if (!actual.equalsIgnoreCase(info.libSha256())) {
@@ -777,15 +926,19 @@ public final class UpdateService {
             }
         }
         Files.createDirectories(staging);
-        int count = extractJars(data, staging);
+        int count = extractJars(data, staging, onlyJars);
         if (count == 0) {
             deleteRecursively(staging);
+            if (onlyJars != null && !onlyJars.isEmpty()) {
+                throw new IllegalStateException("依赖库升级包中未找到待更新的 jar：" + String.join(", ", onlyJars));
+            }
             throw new IllegalStateException("依赖库升级包内容为空（未包含任何 jar）");
         }
         if (progress != null) {
-            progress.accept(95); // 95%：依赖库已就绪，即将开始同步
+            progress.accept(PROGRESS_STAGED_END); // 90%：依赖库已就绪，即将开始同步
         }
-        logUpdate("依赖库升级包已解压 " + count + " 个 jar 到 " + staging);
+        logUpdate("依赖库升级包已解压 " + count + " 个 jar 到 " + staging
+                + (onlyJars == null || onlyJars.isEmpty() ? "" : "（仅新增项）"));
         return staging;
     }
 
@@ -794,6 +947,15 @@ public final class UpdateService {
      * 包级可见，便于 {@code UpdateServiceUpgradeTest} 直接验证。
      */
     static int extractJars(byte[] zipData, Path targetDir) throws java.io.IOException {
+        return extractJars(zipData, targetDir, null);
+    }
+
+    /**
+     * 将升级包中的 jar 解压到目标目录，可只解压指定名称的 jar。
+     *
+     * @param onlyNames 仅解压这些 jar；为 null 或空时解压全部
+     */
+    static int extractJars(byte[] zipData, Path targetDir, Set<String> onlyNames) throws java.io.IOException {
         int count = 0;
         try (ZipInputStream zip = new ZipInputStream(new ByteArrayInputStream(zipData))) {
             ZipEntry entry;
@@ -805,6 +967,9 @@ public final class UpdateService {
                 if (!isSafeJarName(name)) {
                     continue;
                 }
+                if (onlyNames != null && !onlyNames.isEmpty() && !onlyNames.contains(name)) {
+                    continue;
+                }
                 Files.copy(zip, targetDir.resolve(name), StandardCopyOption.REPLACE_EXISTING);
                 count++;
             }
@@ -814,9 +979,17 @@ public final class UpdateService {
 
     /**
      * 将暂存目录中的 jar 就地同步到 lib：覆盖/新增远端 jar、删除远端已移除的 jar。
-     * jar 被占用时会重试，仍失败返回 false（调用方转延迟同步）。
      */
     static boolean syncLibInPlace(Path libDir, Path staging) {
+        return syncLibInPlace(libDir, staging, true);
+    }
+    
+    /**
+     * 将暂存目录中的 jar 就地同步到 lib。jar 被占用时会重试，仍失败返回 false（调用方转延迟同步）。
+     *
+     * @param pruneStale 是否删除 lib 中暂存目录之外的 jar；增量更新时为 false（仅新增，不删除已有 jar）
+     */
+    static boolean syncLibInPlace(Path libDir, Path staging, boolean pruneStale) {
         final int maxAttempts = 5;
         List<String> names;
         try (Stream<Path> stream = Files.list(staging)) {
@@ -834,17 +1007,20 @@ public final class UpdateService {
                         Files.move(source, libDir.resolve(name), StandardCopyOption.REPLACE_EXISTING);
                     }
                 }
-                try (Stream<Path> stream = Files.list(libDir)) {
-                    List<Path> stale = stream.filter(path -> {
-                        String name = path.getFileName().toString();
-                        return isSafeJarName(name) && !names.contains(name);
-                    }).toList();
-                    for (Path path : stale) {
-                        Files.deleteIfExists(path);
+                if (pruneStale) {
+                    try (Stream<Path> stream = Files.list(libDir)) {
+                        List<Path> stale = stream.filter(path -> {
+                            String name = path.getFileName().toString();
+                            return isSafeJarName(name) && !names.contains(name);
+                        }).toList();
+                        for (Path path : stale) {
+                            Files.deleteIfExists(path);
+                        }
                     }
                 }
                 deleteRecursively(staging);
-                logUpdate("依赖库同步完成，共 " + names.size() + " 个 jar");
+                logUpdate("依赖库同步完成，共 " + names.size() + " 个 jar"
+                        + (pruneStale ? "" : "（仅新增项，未覆盖/删除已有 jar）"));
                 return true;
             } catch (java.io.IOException e) {
                 logUpdate("依赖库同步失败（第 " + attempt + "/" + maxAttempts + " 次）: " + e);
@@ -905,17 +1081,22 @@ public final class UpdateService {
 
     /**
      * 延迟替换兜底：exe / jar 被占用导致无法立即就位时，启动一个完全分离的 PowerShell 辅助进程，
-     * 等待本进程退出（文件锁必然释放）后再完成可选的替换动作并拉起新 exe：
-     * <ul>
-     *   <li>{@code newFile} 非空：exe → .old、.new → exe</li>
-     *   <li>{@code stagingLib} 非空：将暂存目录中的 jar 同步进 lib，并按清单删除远端已移除的 jar</li>
-     * </ul>
+     * 等待本进程退出（文件锁必然释放）后再完成可选的替换动作并拉起新 exe。
      * Windows 环境可用；辅助进程启动失败则抛出异常，由上层提示用户手动更新。
-     *
-     * @param keepNames 远端清单中的 jar 名称（决定 lib 内哪些 jar 需要保留）
      */
     private static void scheduleDeferredSwap(Path dir, Path exe, Path newFile, Path oldFile, Path stagingLib, List<String> keepNames)
             throws java.io.IOException {
+        scheduleDeferredSwap(dir, exe, newFile, oldFile, stagingLib, keepNames, true);
+    }
+    
+    /**
+     * 延迟替换兜底：等待本进程退出后完成替换并拉起新 exe。
+     *
+     * @param moveNames 暂存目录中要移动进 lib 的 jar 名
+     * @param pruneLib  是否删除 lib 中不在 moveNames 的多余 jar（增量更新时为 false）
+     */
+    private static void scheduleDeferredSwap(Path dir, Path exe, Path newFile, Path oldFile, Path stagingLib, List<String> moveNames,
+            boolean pruneLib) throws java.io.IOException {
         long pid = ProcessHandle.current().pid();
         Path targetExe = exe != null ? exe : dir.resolve(EXE_NAME);
         StringBuilder script = new StringBuilder("$ErrorActionPreference='Continue';")
@@ -931,13 +1112,16 @@ public final class UpdateService {
         if (stagingLib != null) {
             Path libDir = dir.resolve(LIB_DIR_NAME);
             script.append("$lib='").append(psQuote(libDir)).append("';$stage='").append(psQuote(stagingLib)).append("';")
-                    .append("$keep=@(").append(psQuotedList(keepNames)).append(");")
+                    .append("$move=@(").append(psQuotedList(moveNames)).append(");")
                     .append("New-Item -ItemType Directory -Path $lib -Force | Out-Null;")
                     .append("for($i=0;$i -lt 20;$i++){ try{")
-                    .append(" foreach($n in $keep){ $src=Join-Path $stage $n; if(Test-Path -LiteralPath $src){")
-                    .append(" Move-Item -LiteralPath $src -Destination (Join-Path $lib $n) -Force -ErrorAction Stop } };")
-                    .append(" Get-ChildItem -LiteralPath $lib -Filter *.jar -File | Where-Object { $keep -notcontains $_.Name }")
-                    .append(" | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop }; break")
+                    .append(" foreach($n in $move){ $src=Join-Path $stage $n; if(Test-Path -LiteralPath $src){")
+                    .append(" Move-Item -LiteralPath $src -Destination (Join-Path $lib $n) -Force -ErrorAction Stop } };");
+            if (pruneLib) {
+                script.append(" Get-ChildItem -LiteralPath $lib -Filter *.jar -File | Where-Object { $move -notcontains $_.Name }")
+                        .append(" | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop };");
+            }
+            script.append(" break")
                     .append(" } catch { Start-Sleep -Milliseconds 500 } };")
                     .append("Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue;");
         }
