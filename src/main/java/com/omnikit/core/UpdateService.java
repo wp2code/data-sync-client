@@ -20,8 +20,18 @@ import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
 import java.util.concurrent.Flow;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.IntConsumer;
 import java.util.stream.Stream;
 import java.util.zip.ZipEntry;
@@ -120,9 +130,18 @@ public final class UpdateService {
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(20);
     
     /**
-     * 下载响应超时（等待响应头的时限，不含传输过程）
+     * 下载无进度超时：超过该时长未收到任何数据即判定下载超时（按最近一次收到数据计时，不限制下载总时长）
      */
-    private static final Duration DOWNLOAD_TIMEOUT = Duration.ofSeconds(60);
+    static final Duration DOWNLOAD_IDLE_TIMEOUT = Duration.ofSeconds(30);
+    
+    /**
+     * 下载无进度监控调度器（守护线程，避免挂起的下载永久占用连接/线程）
+     */
+    private static final ScheduledExecutorService DOWNLOAD_WATCHDOG = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "omnikit-update-download-watchdog");
+        t.setDaemon(true);
+        return t;
+    });
     
     /**
      * 网络异常自动重试次数（含首次，共尝试 3 次）
@@ -784,13 +803,25 @@ public final class UpdateService {
      * 下载二进制资产到内存，并在接收过程中按 [fromPct, toPct] 区间报告真实下载进度。
      */
     private byte[] downloadBytes(String url, String what, IntConsumer progress, int fromPct, int toPct) throws Exception {
+        return downloadBytes(url, what, progress, fromPct, toPct, DOWNLOAD_IDLE_TIMEOUT);
+    }
+    
+    /**
+     * 下载二进制资产，支持指定无进度超时时长（包级可见，便于测试注入较短超时）。
+     * 超过 idleTimeout 未收到任何数据即直接超时，不重试、不切换备选地址。
+     */
+    byte[] downloadBytes(String url, String what, IntConsumer progress, int fromPct, int toPct, Duration idleTimeout) throws Exception {
         IntConsumer safeProgress = monotonicProgress(progress);
         Exception lastFailure = null;
         List<String> candidates = repoUrlCandidates(url);
         for (int i = 0; i < candidates.size(); i++) {
             String candidate = candidates.get(i);
             try {
-                return downloadBytesOnce(candidate, what, safeProgress, fromPct, toPct);
+                return downloadBytesOnce(candidate, what, safeProgress, fromPct, toPct, idleTimeout);
+            } catch (DownloadTimeoutException e) {
+                // 无进度超时直接终止：不再重试，也不再尝试备选地址，避免继续等待
+                logUpdate(what + " 失败（" + candidate + "）: " + e.getMessage() + "，已终止下载");
+                throw e;
             } catch (Exception e) {
                 lastFailure = e;
                 if (i < candidates.size() - 1) {
@@ -821,65 +852,17 @@ public final class UpdateService {
     }
     
     /**
-     * 构造带进度回调的 byte[] BodyHandler：内部委托给 {@code ofByteArray}，保持 HTTP/2 重定向场景下
-     * 不出现 "IOException: closed" 的行为；在 {@code onNext} 中按 Content-Length 计算区间内百分比。
+     * 单次下载：发送请求并校验状态码、响应体非空、Content-Length 一致。
      */
-    private static HttpResponse.BodyHandler<byte[]> progressBodyHandler(IntConsumer progress, int fromPct, int toPct) {
-        return responseInfo -> {
-            HttpResponse.BodySubscriber<byte[]> delegate = HttpResponse.BodySubscribers.ofByteArray();
-            long total = responseInfo.headers().firstValueAsLong("Content-Length").orElse(0L);
-            return new HttpResponse.BodySubscriber<byte[]>() {
-                
-                private long received;
-                
-                @Override
-                public java.util.concurrent.CompletionStage<byte[]> getBody() {
-                    return delegate.getBody();
-                }
-                
-                @Override
-                public void onSubscribe(Flow.Subscription subscription) {
-                    delegate.onSubscribe(subscription);
-                }
-                
-                @Override
-                public void onNext(List<ByteBuffer> item) {
-                    for (ByteBuffer buffer : item) {
-                        received += buffer.remaining();
-                    }
-                    delegate.onNext(item);
-                    if (progress != null && total > 0 && toPct > fromPct) {
-                        long scaled = (long) (toPct - fromPct) * received / total;
-                        progress.accept(fromPct + (int) Math.min(toPct - fromPct, scaled));
-                    }
-                }
-                
-                @Override
-                public void onError(Throwable throwable) {
-                    delegate.onError(throwable);
-                }
-                
-                @Override
-                public void onComplete() {
-                    delegate.onComplete();
-                }
-            };
-        };
-    }
-    
-    /**
-     * 单次下载：发送请求并校验状态码、响应体非空、Content-Length 一致
-     */
-    private byte[] downloadBytesOnce(String url, String what, IntConsumer progress, int fromPct, int toPct) throws Exception {
-        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(url)).header("Accept", "application/octet-stream")
-                .header("User-Agent", "OmniKit-Updater");
-        HttpResponse<byte[]> response = sendWithRetry(builder, progressBodyHandler(progress, fromPct, toPct), DOWNLOAD_TIMEOUT, what);
+    private byte[] downloadBytesOnce(String url, String what, IntConsumer progress, int fromPct, int toPct, Duration idleTimeout)
+            throws Exception {
+        HttpResponse<byte[]> response = sendDownloadWithRetry(url, what, progress, fromPct, toPct, idleTimeout);
         if (response.statusCode() != 200) {
             throw new IllegalStateException("下载失败，HTTP " + response.statusCode());
         }
         byte[] data = response.body();
         if (data == null || data.length == 0) {
-            // ofByteArray 收到空响应体通常是 GitHub 防爬或网络中间设备拦截，直接抛出由 sendWithRetry 重试
+            // ofByteArray 收到空响应体通常是 GitHub 防爬或网络中间设备拦截，直接抛出由外层处理
             throw new java.io.IOException("下载失败，响应体为空（可能被网络拦截）");
         }
         long expected = response.headers().firstValueAsLong("Content-Length").orElse(0L);
@@ -888,6 +871,221 @@ public final class UpdateService {
             throw new java.io.IOException("下载不完整，期望 " + expected + " 字节，实际收到 " + data.length + " 字节");
         }
         return data;
+    }
+    
+    /**
+     * 带网络异常重试的下载请求；无进度超时直接抛出，不参与重试。
+     */
+    private HttpResponse<byte[]> sendDownloadWithRetry(String url, String what, IntConsumer progress, int fromPct, int toPct,
+            Duration idleTimeout) throws Exception {
+        Exception lastFailure = null;
+        for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+            try {
+                return sendDownloadOnce(url, what, progress, fromPct, toPct, idleTimeout);
+            } catch (DownloadTimeoutException e) {
+                throw e;
+            } catch (java.io.IOException e) {
+                lastFailure = e;
+                if (attempt < MAX_ATTEMPTS) {
+                    long backoff = RETRY_BACKOFF_MS * (1L << (attempt - 1));
+                    logUpdate(what + " 第 " + attempt + "/" + MAX_ATTEMPTS + " 次请求失败（" + e.getClass().getSimpleName() + ": "
+                            + e.getMessage() + "），" + backoff + "ms 后重试");
+                    try {
+                        Thread.sleep(backoff);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        throw e;
+                    }
+                } else {
+                    logUpdate(what + " 重试 " + MAX_ATTEMPTS + " 次均失败: " + e);
+                }
+            }
+        }
+        throw lastFailure;
+    }
+    
+    /**
+     * 发送单次下载请求并启用无进度看门狗：等待响应头及接收响应体期间，
+     * 超过 idleTimeout 未收到任何数据即主动终止并抛出 {@link DownloadTimeoutException}。
+     */
+    private HttpResponse<byte[]> sendDownloadOnce(String url, String what, IntConsumer progress, int fromPct, int toPct,
+            Duration idleTimeout) throws Exception {
+        HttpRequest request = HttpRequest.newBuilder(URI.create(url)).header("Accept", "application/octet-stream")
+                .header("User-Agent", "OmniKit-Updater").GET().build();
+        AtomicLong lastActivityNanos = new AtomicLong(System.nanoTime());
+        AtomicReference<DownloadTimeoutException> timeoutRef = new AtomicReference<>();
+        AtomicReference<ProgressBodySubscriber> subscriberRef = new AtomicReference<>();
+        CompletableFuture<HttpResponse<byte[]>> responseFuture = http.sendAsync(request, responseInfo -> {
+            ProgressBodySubscriber subscriber = new ProgressBodySubscriber(responseInfo, progress, fromPct, toPct,
+                    lastActivityNanos);
+            // 响应头到达视为一次有效进展，正文阶段重新计算无进度时限（避免连接/重定向耗时挤占正文窗口）
+            lastActivityNanos.set(System.nanoTime());
+            subscriberRef.set(subscriber);
+            DownloadTimeoutException timeout = timeoutRef.get();
+            if (timeout != null) {
+                subscriber.abort(timeout);
+            }
+            return subscriber;
+        });
+        long idleTimeoutNanos = idleTimeout.toNanos();
+        long checkIntervalMs = Math.max(10L, Math.min(250L, idleTimeout.toMillis() / 4));
+        ScheduledFuture<?> watchdog = DOWNLOAD_WATCHDOG.scheduleAtFixedRate(() -> {
+            if (responseFuture.isDone() || System.nanoTime() - lastActivityNanos.get() < idleTimeoutNanos) {
+                return;
+            }
+            DownloadTimeoutException timeout = new DownloadTimeoutException(
+                    what + " 超时：超过 " + formatIdleTimeout(idleTimeout) + " 无进度变化");
+            if (!timeoutRef.compareAndSet(null, timeout)) {
+                return;
+            }
+            ProgressBodySubscriber subscriber = subscriberRef.get();
+            try {
+                if (subscriber != null) {
+                    subscriber.abort(timeout);
+                }
+            } finally {
+                responseFuture.cancel(true);
+            }
+        }, checkIntervalMs, checkIntervalMs, TimeUnit.MILLISECONDS);
+        try {
+            return responseFuture.get();
+        } catch (InterruptedException e) {
+            responseFuture.cancel(true);
+            Thread.currentThread().interrupt();
+            throw e;
+        } catch (ExecutionException | CancellationException e) {
+            DownloadTimeoutException timeout = timeoutRef.get();
+            if (timeout != null) {
+                throw timeout;
+            }
+            Throwable cause = e.getCause();
+            if (cause instanceof Exception ex) {
+                throw ex;
+            }
+            throw e;
+        } finally {
+            watchdog.cancel(false);
+        }
+    }
+    
+    private static String formatIdleTimeout(Duration timeout) {
+        long millis = timeout.toMillis();
+        if (millis >= 1000 && millis % 1000 == 0) {
+            return (millis / 1000) + " 秒";
+        }
+        return millis + " 毫秒";
+    }
+    
+    /**
+     * 带无进度活性追踪的 byte[] BodySubscriber：沿用 ofByteArray 避免 HTTP/2 重定向场景下的
+     * "IOException: closed"，收到数据时刷新 lastActivityNanos，并由看门狗在长时间无进度时强制终止。
+     */
+    private static final class ProgressBodySubscriber implements HttpResponse.BodySubscriber<byte[]> {
+        
+        private final HttpResponse.BodySubscriber<byte[]> delegate = HttpResponse.BodySubscribers.ofByteArray();
+        
+        private final IntConsumer progress;
+        
+        private final int fromPct;
+        
+        private final int toPct;
+        
+        private final long total;
+        
+        private final AtomicLong lastActivityNanos;
+        
+        private final AtomicBoolean aborted = new AtomicBoolean();
+        
+        private volatile Flow.Subscription subscription;
+        
+        private long received;
+        
+        ProgressBodySubscriber(HttpResponse.ResponseInfo responseInfo, IntConsumer progress, int fromPct, int toPct,
+                AtomicLong lastActivityNanos) {
+            this.progress = progress;
+            this.fromPct = fromPct;
+            this.toPct = toPct;
+            this.total = responseInfo.headers().firstValueAsLong("Content-Length").orElse(0L);
+            this.lastActivityNanos = lastActivityNanos;
+        }
+        
+        @Override
+        public java.util.concurrent.CompletionStage<byte[]> getBody() {
+            return delegate.getBody();
+        }
+        
+        @Override
+        public void onSubscribe(Flow.Subscription subscription) {
+            this.subscription = subscription;
+            if (aborted.get()) {
+                subscription.cancel();
+                return;
+            }
+            delegate.onSubscribe(subscription);
+        }
+        
+        @Override
+        public void onNext(List<ByteBuffer> item) {
+            if (aborted.get()) {
+                return;
+            }
+            long added = 0;
+            for (ByteBuffer buffer : item) {
+                added += buffer.remaining();
+            }
+            if (added > 0) {
+                received += added;
+                lastActivityNanos.set(System.nanoTime());
+            }
+            delegate.onNext(item);
+            if (progress != null && total > 0 && toPct > fromPct && added > 0) {
+                long scaled = (long) (toPct - fromPct) * received / total;
+                progress.accept(fromPct + (int) Math.min(toPct - fromPct, scaled));
+            }
+        }
+        
+        @Override
+        public void onError(Throwable throwable) {
+            if (!aborted.get()) {
+                delegate.onError(throwable);
+            }
+        }
+        
+        @Override
+        public void onComplete() {
+            if (!aborted.get()) {
+                delegate.onComplete();
+            }
+        }
+        
+        void abort(DownloadTimeoutException timeout) {
+            if (!aborted.compareAndSet(false, true)) {
+                return;
+            }
+            Flow.Subscription current = subscription;
+            if (current != null) {
+                try {
+                    current.cancel();
+                } catch (RuntimeException ignored) {
+                    // 取消失败仍继续通知 delegate，避免等待线程无法结束
+                }
+            }
+            try {
+                delegate.onError(timeout);
+            } catch (RuntimeException ignored) {
+                // delegate 已完成（如正常结束瞬间超时）时忽略
+            }
+        }
+    }
+    
+    /**
+     * 下载超时异常：超过无进度时限未收到数据时抛出；不做重试与备选地址回退。
+     */
+    static final class DownloadTimeoutException extends java.io.IOException {
+        
+        DownloadTimeoutException(String message) {
+            super(message);
+        }
     }
 
     /**

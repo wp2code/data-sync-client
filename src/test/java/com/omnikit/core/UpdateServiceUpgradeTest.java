@@ -19,12 +19,14 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
@@ -70,6 +72,7 @@ class UpdateServiceUpgradeTest {
         final List<MockResponse> queue = new ArrayList<>();
         /** 队列出队后无响应可取时使用的兜底响应（默认 200 + 空 body） */
         MockResponse fallback = new MockResponse(200, new byte[0], "application/octet-stream");
+        volatile boolean closing;
 
         MockServer() throws IOException {
             this.server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -96,8 +99,30 @@ class UpdateServiceUpgradeTest {
         }
 
         void enqueueHang() {
-            // 用于测试 IOException 重试：handler 啥也不发，让客户端超时
+            // 用于测试超时：handler 不发送响应头，让客户端等待响应头
             queue.add(new MockResponse(-1, null, null));
+        }
+
+        void enqueueStall(byte[] prefix, int declaredLength) {
+            // 发送响应头与部分响应体后停住，用于测试下载中途无进度超时
+            queue.add(new MockResponse(200, prefix, "application/octet-stream", true, declaredLength));
+        }
+
+        void enqueueChunked(byte[] body, int chunkSize, long intervalMs) {
+            // 分块慢速发送：块间隔小于无进度时限，但总耗时大于无进度时限
+            queue.add(new MockResponse(200, body, "application/octet-stream", chunkSize, intervalMs));
+        }
+
+        private void waitWhileOpen(long maxMillis) {
+            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(maxMillis);
+            while (!closing && System.nanoTime() < deadline) {
+                try {
+                    Thread.sleep(20);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            }
         }
 
         private void dispatch(HttpExchange ex) throws IOException {
@@ -110,12 +135,8 @@ class UpdateServiceUpgradeTest {
                 r = fallback;
             }
             if (r.status == -1) {
-                // hang：不调用 sendResponseHeaders，让客户端连接超时
-                try {
-                    Thread.sleep(2000);
-                } catch (InterruptedException ignored) {
-                    Thread.currentThread().interrupt();
-                }
+                // hang：不调用 sendResponseHeaders，模拟等待响应头卡住
+                waitWhileOpen(2000);
                 try {
                     ex.close();
                 } catch (Exception ignored) {
@@ -124,6 +145,34 @@ class UpdateServiceUpgradeTest {
                 return;
             }
             ex.getResponseHeaders().set("Content-Type", r.contentType);
+            if (r.stall) {
+                ex.sendResponseHeaders(r.status, r.declaredLength);
+                try (OutputStream os = ex.getResponseBody()) {
+                    os.write(r.body);
+                    os.flush();
+                    waitWhileOpen(2000);
+                }
+                return;
+            }
+            if (r.chunkSize > 0) {
+                ex.sendResponseHeaders(r.status, r.body.length);
+                try (OutputStream os = ex.getResponseBody()) {
+                    for (int off = 0; off < r.body.length; off += r.chunkSize) {
+                        int len = Math.min(r.chunkSize, r.body.length - off);
+                        os.write(r.body, off, len);
+                        os.flush();
+                        if (off + len < r.body.length) {
+                            try {
+                                Thread.sleep(r.chunkIntervalMs);
+                            } catch (InterruptedException ignored) {
+                                Thread.currentThread().interrupt();
+                                return;
+                            }
+                        }
+                    }
+                }
+                return;
+            }
             if (r.body == null) {
                 ex.sendResponseHeaders(r.status, -1);
                 ex.close();
@@ -137,6 +186,7 @@ class UpdateServiceUpgradeTest {
 
         @Override
         public void close() {
+            closing = true;
             server.stop(0);
         }
 
@@ -144,11 +194,32 @@ class UpdateServiceUpgradeTest {
             final int status;
             final byte[] body;
             final String contentType;
+            final boolean stall;
+            final int declaredLength;
+            final int chunkSize;
+            final long chunkIntervalMs;
 
             MockResponse(int status, byte[] body, String contentType) {
+                this(status, body, contentType, false, 0, 0, 0);
+            }
+
+            MockResponse(int status, byte[] body, String contentType, boolean stall, int declaredLength) {
+                this(status, body, contentType, stall, declaredLength, 0, 0);
+            }
+
+            MockResponse(int status, byte[] body, String contentType, int chunkSize, long chunkIntervalMs) {
+                this(status, body, contentType, false, 0, chunkSize, chunkIntervalMs);
+            }
+
+            private MockResponse(int status, byte[] body, String contentType, boolean stall, int declaredLength,
+                                 int chunkSize, long chunkIntervalMs) {
                 this.status = status;
                 this.body = body;
                 this.contentType = contentType;
+                this.stall = stall;
+                this.declaredLength = declaredLength;
+                this.chunkSize = chunkSize;
+                this.chunkIntervalMs = chunkIntervalMs;
             }
         }
     }
@@ -972,6 +1043,85 @@ class UpdateServiceUpgradeTest {
             assertArrayEquals("OLD_EXE".getBytes(StandardCharsets.UTF_8), Files.readAllBytes(exe), "exe 不应被替换");
             assertFalse(Files.exists(libDir().resolve("dep-a.jar")), "校验失败时不应写入 lib");
             assertFalse(Files.exists(libStagingDir()), "校验失败时应清理暂存目录");
+        }
+    }
+
+    // ─────────── 下载无进度超时 ───────────
+
+    @Nested
+    @DisplayName("下载无进度超时")
+    class DownloadIdleTimeout {
+
+        @Test
+        @DisplayName("默认无进度超时为 30 秒")
+        void defaultIdleTimeoutIs30Seconds() {
+            assertEquals(Duration.ofSeconds(30), UpdateService.DOWNLOAD_IDLE_TIMEOUT);
+        }
+
+        @Test
+        @DisplayName("等待响应头超过时限直接抛出 DownloadTimeoutException，不重试")
+        void timeoutWhileWaitingHeaders() throws Exception {
+            try (MockServer server = new MockServer()) {
+                server.enqueueHang();
+                long start = System.nanoTime();
+                UpdateService.DownloadTimeoutException failure = assertThrows(UpdateService.DownloadTimeoutException.class,
+                        () -> UpdateService.create().downloadBytes(mockDownloadUrl(server), "测试下载", null, 0, 100,
+                                Duration.ofMillis(300)));
+                long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+                assertTrue(failure.getMessage().contains("无进度变化"), failure.getMessage());
+                assertTrue(elapsedMs < 1500, "超时后应立即返回，实际耗时 " + elapsedMs + "ms");
+                assertEquals(1, server.exchanges.size(), "无进度超时不应重试");
+            }
+        }
+
+        @Test
+        @DisplayName("响应体传输中途停滞超过时限直接超时，不重试")
+        void timeoutMidBodyStall() throws Exception {
+            try (MockServer server = new MockServer()) {
+                server.enqueueStall(new byte[128], 1024);
+                List<Integer> progress = new CopyOnWriteArrayList<>();
+                long start = System.nanoTime();
+                UpdateService.DownloadTimeoutException failure = assertThrows(UpdateService.DownloadTimeoutException.class,
+                        () -> UpdateService.create().downloadBytes(mockDownloadUrl(server), "测试下载", progress::add, 0, 100,
+                                Duration.ofMillis(300)));
+                long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+                assertTrue(failure.getMessage().contains("无进度变化"), failure.getMessage());
+                assertTrue(elapsedMs >= 200 && elapsedMs < 1500, "应在无进度时限后立即超时，实际耗时 " + elapsedMs + "ms");
+                assertEquals(1, server.exchanges.size(), "无进度超时不应重试");
+                assertFalse(progress.isEmpty(), "应先收到前缀数据并报告进度");
+                assertTrue(progress.stream().allMatch(p -> p > 0 && p < 100), "超时前应只有部分进度: " + progress);
+            }
+        }
+
+        @Test
+        @DisplayName("持续有数据但总耗时超过无进度时限时不误超时")
+        void slowButProgressingDownloadDoesNotTimeout() throws Exception {
+            byte[] payload = new byte[800];
+            for (int i = 0; i < payload.length; i++) {
+                payload[i] = (byte) i;
+            }
+            try (MockServer server = new MockServer()) {
+                server.enqueueChunked(payload, 200, 200);
+                long start = System.nanoTime();
+                byte[] data = UpdateService.create().downloadBytes(mockDownloadUrl(server), "测试下载", null, 0, 100,
+                        Duration.ofMillis(500));
+                long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+                assertArrayEquals(payload, data);
+                assertTrue(elapsedMs >= 500, "应验证下载总时长超过无进度时限，实际耗时 " + elapsedMs + "ms");
+            }
+        }
+
+        @Test
+        @DisplayName("正常下载在时限内完成时不受影响")
+        void normalDownloadCompletesWithinIdleTimeout() throws Exception {
+            byte[] payload = "ok".getBytes(StandardCharsets.UTF_8);
+            try (MockServer server = new MockServer()) {
+                server.enqueueOk(payload);
+                byte[] data = UpdateService.create().downloadBytes(mockDownloadUrl(server), "测试下载", null, 0, 100,
+                        Duration.ofMillis(300));
+                assertArrayEquals(payload, data);
+                assertEquals(1, server.exchanges.size());
+            }
         }
     }
 }
