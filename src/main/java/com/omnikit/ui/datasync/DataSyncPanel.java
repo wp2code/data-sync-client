@@ -410,7 +410,7 @@ import lombok.extern.slf4j.Slf4j;
                 sideLabel += "[" + oldConn.getDataSource().getSourceName() + "]";
             }
             appendLog(UiConstants.LOG_DISCONNECT + "正在关闭" + sideLabel + "连接…");
-            DbConnector.closeQuietly(oldConn.getConnection());
+            final Connection oldConnection = oldConn.getConnection();
             if (side == Side.SOURCE) {
                 srcConn = null;
                 if (isCloseWindow) {
@@ -422,6 +422,10 @@ import lombok.extern.slf4j.Slf4j;
                     GlobalUtil.removeTargetDataSource();
                 }
             }
+            // 关闭 JDBC 连接可能因网络阻塞，放到后台线程避免卡住 EDT
+            Thread closer = new Thread(() -> DbConnector.closeQuietly(oldConnection), "close-db-connection");
+            closer.setDaemon(true);
+            closer.start();
             appendLog(UiConstants.LOG_DISCONNECT + sideLabel + "连接已关闭");
         }
     }
@@ -951,11 +955,18 @@ import lombok.extern.slf4j.Slf4j;
         // 切换已有连接的 search_path，确保后续查询使用用户选中的 schema
         ConnectionWrapper connWrapper = side == Side.SOURCE ? srcConn : tgtConn;
         if (connWrapper != null && connWrapper.getConnection() != null && ds.isPostgresql()) {
-            try {
-                connWrapper.getConnection().createStatement().execute("SET search_path TO " + schema + ", public");
-            } catch (Exception ignored) {
-                // 忽略 SET 失败
-            }
+            // SET search_path 需要一次 JDBC 往返，放到后台线程避免阻塞 EDT
+            final ConnectionWrapper finalWrapper = connWrapper;
+            final String finalSchema = schema;
+            Thread worker = new Thread(() -> {
+                try (Statement stmt = finalWrapper.getConnection().createStatement()) {
+                    stmt.execute("SET search_path TO " + finalSchema + ", public");
+                } catch (Exception ignored) {
+                    // 忽略 SET 失败
+                }
+            }, "set-search-path");
+            worker.setDaemon(true);
+            worker.start();
         }
         
         fetchTablesInBackground(tablePanel, ds, schema);
@@ -1012,30 +1023,42 @@ import lombok.extern.slf4j.Slf4j;
         
         appendLog(UiConstants.LOG_DDL + "正在生成 " + checkedTables.size() + " 个表的 DDL…");
         
-        // 生成所有表的 DDL
-        StringBuilder allDdl = new StringBuilder();
-        allDdl.append(buildScriptHeader("OmniKit 表结构 DDL 脚本", ds, null, checkedTables.size()));
-        allDdl.append("SET FOREIGN_KEY_CHECKS = 0;\n\n");
-        
-        int successCount = 0;
-        for (String tableName : checkedTables) {
-            String ddl = syncService.generateCreateTableDDL(ds, tableName, schema);
-            allDdl.append(ddl);
-            if (!ddl.startsWith("-- [ERROR]")) {
-                successCount++;
-            }
-        }
-        
-        allDdl.append("SET FOREIGN_KEY_CHECKS = 1;\n");
-        
-        final int finalSuccessCount = successCount;
         final DataSource finalDs = ds;
         final String finalSchema = schema;
-        SwingUtilities.invokeLater(() -> {
-            appendLog(LogUtil.success(
-                    LogUtil.logTime() + UiConstants.LOG_DDL + "DDL 生成完成，共 " + finalSuccessCount + "/" + checkedTables.size() + " 个表"));
-            showDdlPreviewDialog(allDdl.toString(), finalDs, finalSchema, checkedTables);
-        });
+        // 生成 DDL 需要逐表查询数据库元数据，放到后台线程执行，避免阻塞 EDT
+        Thread worker = new Thread(() -> {
+            try {
+                StringBuilder allDdl = new StringBuilder();
+                allDdl.append(buildScriptHeader("OmniKit 表结构 DDL 脚本", finalDs, null, checkedTables.size()));
+                allDdl.append("SET FOREIGN_KEY_CHECKS = 0;\n\n");
+                
+                int successCount = 0;
+                for (String tableName : checkedTables) {
+                    String ddl = syncService.generateCreateTableDDL(finalDs, tableName, finalSchema);
+                    allDdl.append(ddl);
+                    if (!ddl.startsWith("-- [ERROR]")) {
+                        successCount++;
+                    }
+                }
+                
+                allDdl.append("SET FOREIGN_KEY_CHECKS = 1;\n");
+                
+                final int finalSuccessCount = successCount;
+                final String finalDdl = allDdl.toString();
+                SwingUtilities.invokeLater(() -> {
+                    appendLog(LogUtil.success(
+                            LogUtil.logTime() + UiConstants.LOG_DDL + "DDL 生成完成，共 " + finalSuccessCount + "/" + checkedTables.size() + " 个表"));
+                    showDdlPreviewDialog(finalDdl, finalDs, finalSchema, checkedTables);
+                });
+            } catch (Throwable t) {
+                log.error("生成表结构 DDL 失败", t);
+                SwingUtilities.invokeLater(() -> {
+                    appendLog(LogUtil.failed(LogUtil.logTime() + UiConstants.LOG_DDL + "DDL 生成失败: " + t.getMessage()));
+                    JOptionPane.showMessageDialog(this, "生成 DDL 失败: " + t.getMessage(), "错误", JOptionPane.ERROR_MESSAGE);
+                });
+            }
+        }, "ddl-generate");
+        worker.start();
     }
     
     /**
@@ -1292,6 +1315,51 @@ import lombok.extern.slf4j.Slf4j;
     }
     
     /**
+     * 后台读取所选表的列信息，期间显示模态等待框：读取需要逐表连库，放在 EDT 上会冻结整个界面
+     *
+     * @return 表名 → 列列表；等待期间用户关闭等待框时返回 null 表示取消
+     */
+    private LinkedHashMap<String, List<String>> loadTableColumnsWithWait(DataSource ds, List<String> tables, String schema) {
+        final java.util.concurrent.atomic.AtomicReference<LinkedHashMap<String, List<String>>> resultRef =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        FullscreenJDialog waitDialog = new FullscreenJDialog("LOAD_EXPORT_COLUMNS", ownerFrame, "选择导出列", true, 320, 120);
+        waitDialog.setLocationRelativeTo(ownerFrame);
+        JPanel waitPanel = new JPanel(new BorderLayout());
+        waitPanel.setBorder(new EmptyBorder(20, 20, 20, 20));
+        JLabel waitLabel = new JLabel("正在读取表列信息…", SwingConstants.CENTER);
+        waitLabel.setFont(UiConstants.FONT_SANS_12);
+        waitPanel.add(waitLabel, BorderLayout.CENTER);
+        waitDialog.setContentPane(waitPanel);
+        
+        Thread worker = new Thread(() -> {
+            LinkedHashMap<String, List<String>> allTableColumns = new LinkedHashMap<>();
+            Throwable failure = null;
+            try {
+                for (String table : tables) {
+                    allTableColumns.put(table, DbConnector.fetchColumns(ds, table, schema));
+                }
+                resultRef.set(allTableColumns);
+            } catch (Throwable t) {
+                failure = t;
+                log.error("读取导出表列信息失败", t);
+            } finally {
+                final Throwable error = failure;
+                // 无论成功还是异常都必须关闭模态等待框，否则界面会永远停在等待框上
+                SwingUtilities.invokeLater(() -> {
+                    waitDialog.dispose();
+                    if (error != null) {
+                        JOptionPane.showMessageDialog(ownerFrame, "读取表列信息失败: " + error.getMessage(), "导出失败", JOptionPane.ERROR_MESSAGE);
+                    }
+                });
+            }
+        }, "load-export-columns");
+        worker.setDaemon(true);
+        worker.start();
+        waitDialog.setVisible(true);
+        return resultRef.get();
+    }
+    
+    /**
      * 弹出列选择对话框，每张表独立展示列列表和勾选状态
      *
      * @param ds     数据源配置
@@ -1301,11 +1369,10 @@ import lombok.extern.slf4j.Slf4j;
     private Map<String, List<String>> showColumnSelectionDialog(DataSource ds, List<String> tables) {
         String schema = ds.isPostgresql() ? ds.getSchema() : null;
         
-        // 获取每张表的列信息
-        LinkedHashMap<String, List<String>> allTableColumns = new LinkedHashMap<>();
-        for (String table : tables) {
-            List<String> cols = DbConnector.fetchColumns(ds, table, schema);
-            allTableColumns.put(table, cols);
+        // 获取每张表的列信息：需要逐表连库查询，放到后台线程并显示等待框，避免阻塞 EDT
+        LinkedHashMap<String, List<String>> allTableColumns = loadTableColumnsWithWait(ds, tables, schema);
+        if (allTableColumns == null) {
+            return null; // 等待期间用户关闭了等待框，视为取消
         }
         
         // 检查是否有任何表的列信息
@@ -1485,21 +1552,44 @@ import lombok.extern.slf4j.Slf4j;
         JPanel btnPanel = new JPanel(new FlowLayout(FlowLayout.RIGHT, 10, 10));
         JButton cancelIncrementBtn = ButtonFactory.createSecondary("排除自增列");
         cancelIncrementBtn.addActionListener(e -> {
-            for (java.util.Map.Entry<String, List<String>> entry : allTableColumns.entrySet()) {
-                String tableName = entry.getKey();
-                String autoCol = DbConnector.fetchAutoIncrementColumn(ds, tableName, schema);
-                if (autoCol != null) {
-                    List<JCheckBox> cbs = allCheckBoxes.get(tableName);
-                    if (cbs != null) {
-                        for (JCheckBox cb : cbs) {
-                            if (cb.getText().equalsIgnoreCase(autoCol)) {
-                                cb.setSelected(false);
-                                break;
+            // 查询自增列需要连库，放到后台线程，完成后回到界面线程取消勾选
+            final List<String> tableNames = new ArrayList<>(allTableColumns.keySet());
+            cancelIncrementBtn.setEnabled(false);
+            Thread worker = new Thread(() -> {
+                Map<String, String> autoColumns = new LinkedHashMap<>();
+                try {
+                    for (String tableName : tableNames) {
+                        autoColumns.put(tableName, DbConnector.fetchAutoIncrementColumn(ds, tableName, schema));
+                    }
+                } catch (Throwable t) {
+                    log.error("查询自增列失败", t);
+                } finally {
+                    // 无论成功还是异常都要恢复按钮可用状态
+                    SwingUtilities.invokeLater(() -> {
+                        if (!dialog.isDisplayable()) {
+                            return;
+                        }
+                        cancelIncrementBtn.setEnabled(true);
+                        for (Map.Entry<String, String> entry : autoColumns.entrySet()) {
+                            String autoCol = entry.getValue();
+                            if (autoCol == null) {
+                                continue;
+                            }
+                            List<JCheckBox> cbs = allCheckBoxes.get(entry.getKey());
+                            if (cbs != null) {
+                                for (JCheckBox cb : cbs) {
+                                    if (cb.getText().equalsIgnoreCase(autoCol)) {
+                                        cb.setSelected(false);
+                                        break;
+                                    }
+                                }
                             }
                         }
-                    }
+                    });
                 }
-            }
+            }, "exclude-auto-increment");
+            worker.setDaemon(true);
+            worker.start();
         });
         JButton copyScriptBtn = ButtonFactory.createSecondary("一键复制");
         JButton saveScriptBtn = ButtonFactory.createPrimary("保存脚本");
@@ -2170,18 +2260,6 @@ import lombok.extern.slf4j.Slf4j;
             return;
         }
         
-        // 等待连接就绪
-        ConnectionWrapper srcWrapper = waitForConnection(srcConn, Side.SOURCE);
-        ConnectionWrapper tgtWrapper = waitForConnection(tgtConn, Side.TARGET);
-        if (srcWrapper == null || srcWrapper.getConnection() == null) {
-            JOptionPane.showMessageDialog(this, "源数据库未连接，请先连接", "提示", JOptionPane.WARNING_MESSAGE);
-            return;
-        }
-        if (tgtWrapper == null || tgtWrapper.getConnection() == null) {
-            JOptionPane.showMessageDialog(this, "目标数据库未连接，请先连接", "提示", JOptionPane.WARNING_MESSAGE);
-            return;
-        }
-        
         String srcSchema = getSelectedSchema(Side.SOURCE);
         String tgtSchema = getSelectedSchema(Side.TARGET);
         
@@ -2196,8 +2274,20 @@ import lombok.extern.slf4j.Slf4j;
         if (tgtSchema != null) {
             target.setSchema(tgtSchema);
         }
+        final ConnectionWrapper[] knownWrappers = new ConnectionWrapper[] {srcConn, tgtConn};
         // 后台执行比较
         new Thread(() -> {
+            // 等待连接就绪：轮询等待会阻塞线程，不能放在 EDT 上
+            ConnectionWrapper srcWrapper = waitForConnection(knownWrappers[0], Side.SOURCE);
+            if (srcWrapper == null || srcWrapper.getConnection() == null) {
+                SwingUtilities.invokeLater(() -> JOptionPane.showMessageDialog(this, "源数据库未连接，请先连接", "提示", JOptionPane.WARNING_MESSAGE));
+                return;
+            }
+            ConnectionWrapper tgtWrapper = waitForConnection(knownWrappers[1], Side.TARGET);
+            if (tgtWrapper == null || tgtWrapper.getConnection() == null) {
+                SwingUtilities.invokeLater(() -> JOptionPane.showMessageDialog(this, "目标数据库未连接，请先连接", "提示", JOptionPane.WARNING_MESSAGE));
+                return;
+            }
             try {
                 StringBuilder allScripts = new StringBuilder();
                 StringBuilder summaryDetailHtml = new StringBuilder();

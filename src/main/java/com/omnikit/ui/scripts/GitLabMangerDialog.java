@@ -22,6 +22,8 @@ import org.gitlab4j.api.GitLabApi;
  **/
 public class GitLabMangerDialog extends AbsDialog {
     
+    private final Frame ownerFrame;
+    
     private JTextField nameField;
     
     private JTextField urlField;
@@ -35,6 +37,7 @@ public class GitLabMangerDialog extends AbsDialog {
     
     public GitLabMangerDialog(Frame owner) {
         super(owner, "GitLab 配置", true, 520, 440);
+        this.ownerFrame = owner;
         initUI();
         loadSavedConfig();
     }
@@ -173,14 +176,21 @@ public class GitLabMangerDialog extends AbsDialog {
         }
     }
     
+    /**
+     * 后台线程执行登录：登录是同步 HTTP 请求，放在 UI 线程会阻塞 EDT 导致整个界面输入框无响应
+     */
     private void gitLabLogin(GitLabAuthConfig config) {
-        try {
-            final GitLabApi gitLabApi = GitLabService.getInstance().login(config, false);
-            LogUtil.appendLog(LogUtil.success("GitLab登录保存成功！Token: " + gitLabApi.getAuthToken()), LogUtil.DATA_SYNC_UI_LOG_AREA);
-            SwingUtilities.invokeLater(
-                    () -> JOptionPane.showMessageDialog(this, "登录保存成功！", "测试登录", JOptionPane.INFORMATION_MESSAGE, IconUtil.success()));
-        } catch (Exception ex) {
-            SwingUtilities.invokeLater(() -> JOptionPane.showMessageDialog(this, "登录失败: " + ex.getMessage(), "登录", JOptionPane.ERROR_MESSAGE));
-        }
+        Thread worker = new Thread(() -> {
+            try {
+                final GitLabApi gitLabApi = GitLabService.getInstance().login(config, false);
+                LogUtil.appendLog(LogUtil.success("GitLab登录保存成功！Token: " + gitLabApi.getAuthToken()), LogUtil.DATA_SYNC_UI_LOG_AREA);
+                SwingUtilities.invokeLater(() -> JOptionPane.showMessageDialog(ownerFrame, "登录保存成功！", "测试登录", JOptionPane.INFORMATION_MESSAGE,
+                        IconUtil.success()));
+            } catch (Exception ex) {
+                SwingUtilities.invokeLater(() -> JOptionPane.showMessageDialog(ownerFrame, "登录失败: " + ex.getMessage(), "登录", JOptionPane.ERROR_MESSAGE));
+            }
+        }, "gitlab-login");
+        worker.setDaemon(true);
+        worker.start();
     }
 }

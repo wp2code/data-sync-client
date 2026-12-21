@@ -112,7 +112,8 @@ public class OmniKitUI extends JFrame {
         addWindowListener(new WindowAdapter() {
             @Override
             public void windowActivated(WindowEvent e) {
-                GitLabService.getInstance().autoLogin();
+                // 异步自动登录：windowActivated 在 EDT 上触发，同步登录会阻塞整个界面
+                GitLabService.getInstance().autoLoginAsync();
                 super.windowActivated(e);
             }
             

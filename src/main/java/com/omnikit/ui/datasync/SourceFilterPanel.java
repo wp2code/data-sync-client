@@ -10,9 +10,12 @@ import java.awt.*;
 import java.awt.event.ComponentAdapter;
 import java.awt.event.ComponentEvent;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 import javax.swing.*;
@@ -108,6 +111,9 @@ public class SourceFilterPanel extends JPanel {
     
     /** 列元数据缓存（表名 → 列名 → 类型），只在切到该表时读取一次 */
     private final Map<String, Map<String, String>> columnCache = new LinkedHashMap<>();
+    
+    /** 正在后台读取列元数据的表，避免切表/加行时重复发起查询 */
+    private final Set<String> columnLoading = new HashSet<>();
     
     private final Function<String, Map<String, String>> columnSupplier;
     
@@ -699,25 +705,68 @@ public class SourceFilterPanel extends JPanel {
     }
     
     /**
-     * 读取列元数据：失败时返回空 Map，列下拉仍可手工输入列名
+     * 读取列元数据：已缓存时直接返回；未缓存时先返回空 Map 并调度后台加载。
+     * 读取列信息需要连接数据库，同步读取会阻塞 EDT 导致整个界面输入框无响应；
+     * 加载完成后由 {@link #loadColumnsAsync(String)} 回填到当前表的条件行。
      */
     private Map<String, String> columnsOf(String table) {
-        return columnCache.computeIfAbsent(table, key -> {
+        if (table == null) {
+            return new LinkedHashMap<>();
+        }
+        Map<String, String> cached = columnCache.get(table);
+        if (cached != null) {
+            return cached;
+        }
+        loadColumnsAsync(table);
+        return new LinkedHashMap<>();
+    }
+    
+    /**
+     * 后台加载指定表的列元数据，完成后回到界面线程回填当前表条件行的列下拉
+     */
+    private void loadColumnsAsync(String table) {
+        if (!columnLoading.add(table)) {
+            return;
+        }
+        if (columnSupplier == null) {
+            columnLoading.remove(table);
+            columnCache.put(table, new LinkedHashMap<>());
+            return;
+        }
+        Thread worker = new Thread(() -> {
             Map<String, String> columns = new LinkedHashMap<>();
-            if (columnSupplier == null) {
-                return columns;
-            }
             try {
-                Map<String, String> loaded = columnSupplier.apply(key);
+                Map<String, String> loaded = columnSupplier.apply(table);
                 if (loaded != null) {
                     columns.putAll(loaded);
                 }
             } catch (Exception e) {
                 // 元数据读取失败不影响配置：列名可手工输入，类型按字符串处理
-                return columns;
             }
-            return columns;
-        });
+            final Map<String, String> loadedColumns = columns;
+            SwingUtilities.invokeLater(() -> {
+                columnLoading.remove(table);
+                columnCache.put(table, loadedColumns);
+                applyColumnsToCurrentRows(table, loadedColumns);
+            });
+        }, "src-filter-columns-" + table);
+        worker.setDaemon(true);
+        worker.start();
+    }
+    
+    /**
+     * 列元数据到达后回填到当前表的所有条件行；用户已切表时丢弃，避免把 A 表的列填到 B 表下
+     */
+    private void applyColumnsToCurrentRows(String table, Map<String, String> loaded) {
+        if (table == null || !table.equals(currentTable) || loaded == null || loaded.isEmpty()) {
+            return;
+        }
+        for (Component component : rowsPanel.getComponents()) {
+            if (component instanceof ConditionRow) {
+                ((ConditionRow) component).updateColumns(loaded);
+            }
+        }
+        updateSummary();
     }
     
     // ────────── 汇总与预览 ──────────
@@ -890,7 +939,12 @@ public class SourceFilterPanel extends JPanel {
      */
     private class ConditionRow extends JPanel {
         
-        private final Map<String, String> columns;
+        private Map<String, String> columns;
+        
+        /** 回显时条件的列名与类型：列元数据未加载完时用于保持原有类型，避免类型丢失 */
+        private String originalColumn;
+        
+        private String originalType;
         
         private final JComboBox<String> connectorCombo;
         
@@ -1023,6 +1077,29 @@ public class SourceFilterPanel extends JPanel {
             }
         }
         
+        /**
+         * 列元数据加载完成后更新列候选：保留用户当前输入的文本，程序化回填不算编辑
+         */
+        void updateColumns(Map<String, String> loaded) {
+            if (loaded == null || loaded.isEmpty()) {
+                return;
+            }
+            String current = selectedColumn();
+            adjusting = true;
+            try {
+                columns = loaded;
+                columnCombo.removeAllItems();
+                for (String name : loaded.keySet()) {
+                    columnCombo.addItem(name);
+                }
+                columnCombo.setSelectedItem(current);
+                columnCombo.getEditor().setItem(current);
+            } finally {
+                adjusting = false;
+            }
+            refreshColumnHint();
+        }
+        
         private void load(FilterCondition condition) {
             if (condition.isRaw()) {
                 operatorCombo.setSelectedItem(RAW_LABEL);
@@ -1030,7 +1107,9 @@ public class SourceFilterPanel extends JPanel {
             } else {
                 String operator = condition.getOperator() == null ? "=" : condition.getOperator();
                 operatorCombo.setSelectedItem(SourceFilterUtil.OPERATORS.contains(operator) ? operator : "=");
-                columnCombo.setSelectedItem(condition.getColumn() == null ? "" : condition.getColumn());
+                originalColumn = condition.getColumn() == null ? "" : condition.getColumn();
+                originalType = condition.getDataType();
+                columnCombo.setSelectedItem(originalColumn);
                 valueField.setText(condition.getValue() == null ? "" : condition.getValue());
                 value2Field.setText(condition.getValue2() == null ? "" : condition.getValue2());
             }
@@ -1093,7 +1172,12 @@ public class SourceFilterPanel extends JPanel {
             }
             String column = selectedColumn();
             condition.setColumn(column);
-            condition.setDataType(resolveDataType(column));
+            String dataType = resolveDataType(column);
+            // 列元数据尚未加载完成时沿用原条件类型，避免列类型被清空改变值的引号处理
+            if (dataType.isEmpty() && Objects.equals(column, originalColumn) && originalType != null) {
+                dataType = originalType;
+            }
+            condition.setDataType(dataType);
             condition.setOperator(operator);
             condition.setValue(valueField.getText().trim());
             // 非 BETWEEN 时不带第二值，避免切换运算符后残留旧值被写进配置

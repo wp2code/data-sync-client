@@ -11,6 +11,7 @@ import com.mysql.cj.util.StringUtils;
 import java.io.InputStream;
 import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
 import org.gitlab4j.api.GitLabApi;
@@ -33,10 +34,20 @@ import org.gitlab4j.models.Constants;
 @Slf4j
 public class GitLabService {
     
-    private GitLabApi gitLabClient;
+    /** 登录后的客户端引用：可能被后台自动登录线程写入，需保证可见性 */
+    private volatile GitLabApi gitLabClient;
+    
+    /** 自动登录是否进行中：窗口反复激活时防止并发重复登录 */
+    private final AtomicBoolean autoLoginInFlight = new AtomicBoolean(false);
+    
+    /** 上次自动登录尝试时间：失败后按间隔节流重试 */
+    private volatile long lastAutoLoginAttemptAt;
+    
+    /** 自动登录失败后的重试间隔（毫秒） */
+    private static final long AUTO_LOGIN_RETRY_INTERVAL_MS = 30_000L;
     
     @Getter
-    private GitLabAuthConfig gitLabAuthConfig;
+    private volatile GitLabAuthConfig gitLabAuthConfig;
     
     private final Cache<Long, List<Project>> PROJECT_CACHE = CacheBuilder.newBuilder().maximumSize(1000).expireAfterWrite(Duration.ofHours(2))
             .build();
@@ -61,7 +72,7 @@ public class GitLabService {
      * @param isAutoLogin 是否自动登录
      * @return token
      */
-    public GitLabApi login(GitLabAuthConfig login, boolean isAutoLogin) {
+    public synchronized GitLabApi login(GitLabAuthConfig login, boolean isAutoLogin) {
         try {
             final GitLabApi gitLabApi = GitLabApi.oauth2Login(login.getUrl(), login.getUsername(), login.getPassword());
             this.gitLabClient = gitLabApi;
@@ -81,10 +92,50 @@ public class GitLabService {
         gitLabClient(true);
     }
     
+    /**
+     * 异步自动登录：窗口激活等 UI 回调中调用，登录请求放到后台线程执行，
+     * 避免同步网络请求阻塞 EDT 导致整个界面（含所有输入框）间歇性无响应
+     */
+    public void autoLoginAsync() {
+        if (this.gitLabClient != null) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if (now - lastAutoLoginAttemptAt < AUTO_LOGIN_RETRY_INTERVAL_MS) {
+            return;
+        }
+        if (!autoLoginInFlight.compareAndSet(false, true)) {
+            return;
+        }
+        lastAutoLoginAttemptAt = now;
+        Thread worker = new Thread(() -> {
+            try {
+                gitLabClient(true);
+            } catch (Exception ex) {
+                log.debug("[GitLab] Auto login skipped: {}", ex.getMessage());
+            } finally {
+                autoLoginInFlight.set(false);
+            }
+        }, "gitlab-auto-login");
+        worker.setDaemon(true);
+        worker.start();
+    }
+    
+    /**
+     * 自动登录是否仍在进行（异步登录尚未完成）：界面据此区分“正在登录”与“确实未登录”
+     */
+    public boolean isAutoLoginInProgress() {
+        return autoLoginInFlight.get();
+    }
+    
+    /**
+     * 登出：不加锁，避免后台登录正在持有锁进行 HTTP 请求时把 EDT（应用退出路径）阻塞
+     */
     public void logout() {
         PROJECT_CACHE.cleanUp();
         BRANCH_CACHE.cleanUp();
         gitLabClient = null;
+        lastAutoLoginAttemptAt = 0;
     }
     
     /**
@@ -267,7 +318,7 @@ public class GitLabService {
     }
     
     
-    private GitLabApi gitLabClient(boolean isAutoLogin) {
+    private synchronized GitLabApi gitLabClient(boolean isAutoLogin) {
         if (this.gitLabClient == null) {
             final GitLabAuthConfig gitLabAuthConfig = SQLiteConfigUtil.getInstance().loadGitLabAuthConfig();
             this.gitLabAuthConfig = gitLabAuthConfig;

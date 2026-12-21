@@ -1227,12 +1227,37 @@ public class ScriptPanel extends AbsJPanl {
     
     private void loadProjectsForConfig(FilterComboBox<ProjectItem> projectCombo, FilterComboBox<String> branchCombo, String preselectProjectOrId) {
         projectCombo.clearAllItems();
-        String msg = GitLabService.getInstance().isLogin() ? "（查询中...）" : "(未登录GitLabl)";
+        boolean loginPending = !GitLabService.getInstance().isLogin() && GitLabService.getInstance().isAutoLoginInProgress();
+        String msg = GitLabService.getInstance().isLogin() ? "（查询中...）" : loginPending ? "（登录中...）" : "(未登录GitLabl)";
         projectCombo.addItem(new ProjectItem(null, null, msg));
         projectCombo.setEnabled(false);
         branchCombo.clearAllItems();
         branchCombo.setEnabled(false);
         if (!GitLabService.getInstance().isLogin()) {
+            if (loginPending) {
+                // 启动后的 GitLab 自动登录在后台线程进行：等它结束后再加载，避免弹窗停在“登录中”
+                Thread waiter = new Thread(() -> {
+                    long deadline = System.currentTimeMillis() + 15_000L;
+                    while (GitLabService.getInstance().isAutoLoginInProgress() && System.currentTimeMillis() < deadline) {
+                        try {
+                            Thread.sleep(100);
+                        } catch (InterruptedException ex) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        }
+                    }
+                    SwingUtilities.invokeLater(() -> {
+                        if (GitLabService.getInstance().isLogin()) {
+                            loadProjectsForConfig(projectCombo, branchCombo, preselectProjectOrId);
+                        } else {
+                            projectCombo.clearAllItems();
+                            projectCombo.addItem(new ProjectItem(null, null, "(未登录GitLabl)"));
+                        }
+                    });
+                }, "wait-gitlab-auto-login");
+                waiter.setDaemon(true);
+                waiter.start();
+            }
             return;
         }
         new Thread(() -> {
