@@ -193,9 +193,10 @@ public final class UpdateService {
      * @param libUrl    依赖库包下载地址（空串表示本次无依赖库升级）
      * @param libSha256 依赖库包的 SHA-256（空串表示不校验）
      * @param libEntries 依赖库清单（空表示无法判断依赖库是否需要升级）
+     * @param libUpdateRequired 检查阶段本地 lib 与远端清单是否存在差异（实际下载前仍会重新比对）
      */
     public record UpdateInfo(String version, String url, String sha256, String notes, String libUrl, String libSha256,
-            List<LibEntry> libEntries) {
+            List<LibEntry> libEntries, boolean libUpdateRequired) {
         
         public UpdateInfo {
             libUrl = libUrl == null ? "" : libUrl;
@@ -207,7 +208,15 @@ public final class UpdateService {
          * 仅 exe 的升级信息（旧调用方兼容）
          */
         public UpdateInfo(String version, String url, String sha256, String notes) {
-            this(version, url, sha256, notes, "", "", List.of());
+            this(version, url, sha256, notes, "", "", List.of(), false);
+        }
+
+        /**
+         * 兼容旧调用方：带有依赖库资产时默认需要更新依赖库（实际下载前仍会按本地 lib 再次比对）
+         */
+        public UpdateInfo(String version, String url, String sha256, String notes, String libUrl, String libSha256,
+                List<LibEntry> libEntries) {
+            this(version, url, sha256, notes, libUrl, libSha256, libEntries, true);
         }
         
         /**
@@ -215,6 +224,13 @@ public final class UpdateService {
          */
         public boolean hasLibAsset() {
             return !libUrl.isBlank() && !libEntries.isEmpty();
+        }
+
+        /**
+         * 本次升级是否需要下载依赖库升级包：仅当本地 lib 与远端清单存在差异时为 true
+         */
+        public boolean hasLibUpdate() {
+            return hasLibAsset() && libUpdateRequired;
         }
     }
     
@@ -452,17 +468,36 @@ public final class UpdateService {
         String sha256 = sha256AssetUrl == null ? "" : parseSha256Asset(readTextAsset(sha256AssetUrl, "SHA-256 校验文件"));
         
         // 依赖库升级通道：需同时提供清单与升级包，缺任一则本次仅升级 exe（兼容旧 Release）
-        String libSha256 = libSha256AssetUrl == null ? "" : parseSha256Asset(readTextAsset(libSha256AssetUrl, "依赖库校验文件"));
         List<LibEntry> libEntries = libManifestUrl == null ? List.of() : parseLibManifest(readTextAsset(libManifestUrl, "依赖库清单"));
+        String libSha256 = "";
+        boolean libUpdateRequired = false;
         if (libUrl == null || libEntries.isEmpty()) {
             if (libUrl != null || libManifestUrl != null) {
                 logUpdate("依赖库清单或升级包不完整（清单 " + libEntries.size() + " 项），本次仅升级 exe");
             }
             libUrl = null;
-            libSha256 = "";
             libEntries = List.of();
+        } else {
+            // 先与本地 lib 比对：只有第三方依赖包实际发生变化时才需要下载依赖库升级包
+            Path exe = currentExePath();
+            if (exe != null) {
+                Path libDir = exe.getParent().resolve(LIB_DIR_NAME);
+                LibDiff diff = diffLib(libDir, libEntries);
+                libUpdateRequired = !diff.isEmpty();
+                if (!libUpdateRequired) {
+                    logUpdate("本地依赖库与远端清单一致（" + libEntries.size() + " 个 jar），本次升级不下载依赖库");
+                }
+            } else {
+                // 无法定位当前 exe/lib（如开发环境）：保留资产信息，实际下载前仍会按本地 lib 再比对
+                libUpdateRequired = true;
+            }
+            // 无论本次是否需要更新依赖库都读取校验文件：体积很小，且可避免检查后本地 lib 发生变化时无校验下载
+            if (libSha256AssetUrl != null) {
+                libSha256 = parseSha256Asset(readTextAsset(libSha256AssetUrl, "依赖库校验文件"));
+            }
         }
-        return new UpdateInfo(version, exeUrl, sha256, release.path("body").asText(""), libUrl == null ? "" : libUrl, libSha256, libEntries);
+        return new UpdateInfo(version, exeUrl, sha256, release.path("body").asText(""), libUrl == null ? "" : libUrl,
+                libSha256, libEntries, libUpdateRequired);
     }
     
     /**
@@ -594,8 +629,10 @@ public final class UpdateService {
         }
         logUpdate("开始更新 " + UiConstants.VERSION + " -> " + info.version() + "，当前 exe: " + exe);
         logUpdate("下载地址 " + info.url());
-        if (info.hasLibAsset()) {
-            logUpdate("本次 Release 提供依赖库升级包（清单 " + info.libEntries().size() + " 个 jar）: " + info.libUrl());
+        if (info.hasLibUpdate()) {
+            logUpdate("本次更新包含依赖库变更（清单 " + info.libEntries().size() + " 个 jar），将下载依赖库升级包: " + info.libUrl());
+        } else if (info.hasLibAsset()) {
+            logUpdate("本地依赖库与远端清单一致，本次仅升级 exe，不下载依赖库");
         }
         // 仅执行下载 + 校验 + 替换（不含重启），便于单元测试覆盖
         boolean inPlace = performDownloadAndReplace(exe, info, progress);

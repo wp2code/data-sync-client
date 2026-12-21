@@ -655,6 +655,116 @@ class UpdateServiceUpgradeTest {
         }
 
         @Test
+        @DisplayName("UpdateInfo.hasLibUpdate：仅本地依赖库存在差异时为 true")
+        void hasLibUpdateFlag() {
+            List<UpdateService.LibEntry> entries = List.of(new UpdateService.LibEntry("a.jar", 1, "x"));
+            assertFalse(new UpdateService.UpdateInfo("v1", "u", "", "").hasLibUpdate(), "无依赖库资产时无需更新");
+            assertFalse(new UpdateService.UpdateInfo("v1", "u", "", "", "lib-url", "", entries, false).hasLibUpdate(),
+                    "本地与远端清单一致时不应下载依赖库");
+            assertTrue(new UpdateService.UpdateInfo("v1", "u", "", "", "lib-url", "", entries, true).hasLibUpdate(),
+                    "本地依赖库存在差异时应下载依赖库");
+            assertFalse(new UpdateService.UpdateInfo("v1", "u", "", "", "", "", entries, true).hasLibUpdate(),
+                    "缺少下载地址时即使标记差异也不应触发下载");
+            assertTrue(new UpdateService.UpdateInfo("v1", "u", "", "", "lib-url", "", entries).hasLibUpdate(),
+                    "兼容旧构造方法默认按需要更新依赖库处理");
+        }
+
+        @Test
+        @DisplayName("checkForUpdate：本地依赖库与清单一致时不请求依赖库升级包")
+        void checkUpdateSkipsLibZipWhenLocalMatches() throws Exception {
+            createFakeExe("OLD_EXE".getBytes(StandardCharsets.UTF_8));
+            System.setProperty("user.dir", tempDir.toString());
+            byte[] dep = "same-dep".getBytes(StandardCharsets.UTF_8);
+            Files.createDirectories(libDir());
+            Files.write(libDir().resolve("dep-a.jar"), dep);
+            String manifest = "dep-a.jar\t" + dep.length + "\t" + sha256Of(dep) + "\n";
+            String libSha = "b".repeat(64);
+
+            try (MockServer server = new MockServer()) {
+                server.enqueueOk(releaseJson(server.baseUrl()).getBytes(StandardCharsets.UTF_8), "application/json");
+                server.enqueueOk(manifest.getBytes(StandardCharsets.UTF_8), "text/plain");
+                server.enqueueOk((libSha + "  OmniKit-lib.zip\n").getBytes(StandardCharsets.UTF_8), "text/plain");
+                UpdateService.UpdateInfo info = UpdateService.create().checkForUpdate(server.baseUrl());
+
+                assertTrue(info.hasLibAsset(), "Release 提供了依赖库资产");
+                assertFalse(info.hasLibUpdate(), "本地依赖库与清单一致时不应更新依赖库");
+                assertEquals(libSha, info.libSha256(), "校验文件仍应读取，供下载前复核使用");
+                List<String> paths = pathsOf(server);
+                assertEquals(List.of("/releases/latest", "/OmniKit-lib.manifest", "/OmniKit-lib.zip.sha256"), paths,
+                        "只应请求 Release API、依赖库清单与校验文件");
+                assertFalse(paths.stream().anyMatch(p -> p.endsWith("/OmniKit-lib.zip")),
+                        "本地一致时不应请求依赖库升级包");
+            }
+        }
+
+        @Test
+        @DisplayName("checkForUpdate：本地依赖库有差异时请求清单与校验文件，检查阶段不下载升级包")
+        void checkUpdateFetchesLibShaOnlyWhenChanged() throws Exception {
+            createFakeExe("OLD_EXE".getBytes(StandardCharsets.UTF_8));
+            System.setProperty("user.dir", tempDir.toString());
+            byte[] dep = "new-dep".getBytes(StandardCharsets.UTF_8);
+            String manifest = "dep-a.jar\t" + dep.length + "\t" + sha256Of(dep) + "\n";
+            String libSha = "a".repeat(64);
+
+            try (MockServer server = new MockServer()) {
+                server.enqueueOk(releaseJson(server.baseUrl()).getBytes(StandardCharsets.UTF_8), "application/json");
+                server.enqueueOk(manifest.getBytes(StandardCharsets.UTF_8), "text/plain");
+                server.enqueueOk((libSha + "  OmniKit-lib.zip\n").getBytes(StandardCharsets.UTF_8), "text/plain");
+                UpdateService.UpdateInfo info = UpdateService.create().checkForUpdate(server.baseUrl());
+
+                assertTrue(info.hasLibAsset(), "Release 提供了依赖库资产");
+                assertTrue(info.hasLibUpdate(), "本地缺少依赖库 jar 时应判定需要更新依赖库");
+                assertEquals(libSha, info.libSha256(), "需要更新依赖库时应读取对应校验文件");
+                List<String> paths = pathsOf(server);
+                assertEquals(List.of("/releases/latest", "/OmniKit-lib.manifest", "/OmniKit-lib.zip.sha256"), paths,
+                        "应请求 Release API、清单与校验文件");
+                assertFalse(paths.stream().anyMatch(p -> p.endsWith("/OmniKit-lib.zip")),
+                        "检查阶段不应下载依赖库升级包");
+            }
+        }
+
+        @Test
+        @DisplayName("checkForUpdate：旧 Release 无依赖库资产时仅返回 exe 升级信息")
+        void checkUpdateOldReleaseWithoutLibAssets() throws Exception {
+            createFakeExe("OLD_EXE".getBytes(StandardCharsets.UTF_8));
+            System.setProperty("user.dir", tempDir.toString());
+
+            try (MockServer server = new MockServer()) {
+                String json = "{\n"
+                        + "  \"tag_name\": \"v9.9.9\",\n"
+                        + "  \"body\": \"notes\",\n"
+                        + "  \"assets\": [\n"
+                        + "    {\"name\": \"OmniKit.exe\", \"browser_download_url\": \"" + server.baseUrl() + "/OmniKit.exe\"}\n"
+                        + "  ]\n"
+                        + "}";
+                server.enqueueOk(json.getBytes(StandardCharsets.UTF_8), "application/json");
+                UpdateService.UpdateInfo info = UpdateService.create().checkForUpdate(server.baseUrl());
+
+                assertFalse(info.hasLibAsset(), "旧 Release 无依赖库资产");
+                assertFalse(info.hasLibUpdate(), "无依赖库资产时不应更新依赖库");
+                assertFalse(info.libUpdateRequired(), "无依赖库资产时更新标记应为 false");
+                assertEquals(List.of("/releases/latest"), pathsOf(server), "只需请求 Release API");
+            }
+        }
+
+        private List<String> pathsOf(MockServer server) {
+            return server.exchanges.stream().map(e -> e.getRequestURI().getPath()).toList();
+        }
+
+        private String releaseJson(String baseUrl) {
+            return "{\n"
+                    + "  \"tag_name\": \"v9.9.9\",\n"
+                    + "  \"body\": \"notes\",\n"
+                    + "  \"assets\": [\n"
+                    + "    {\"name\": \"OmniKit.exe\", \"browser_download_url\": \"" + baseUrl + "/OmniKit.exe\"},\n"
+                    + "    {\"name\": \"OmniKit-lib.zip\", \"browser_download_url\": \"" + baseUrl + "/OmniKit-lib.zip\"},\n"
+                    + "    {\"name\": \"OmniKit-lib.zip.sha256\", \"browser_download_url\": \"" + baseUrl + "/OmniKit-lib.zip.sha256\"},\n"
+                    + "    {\"name\": \"OmniKit-lib.manifest\", \"browser_download_url\": \"" + baseUrl + "/OmniKit-lib.manifest\"}\n"
+                    + "  ]\n"
+                    + "}";
+        }
+
+        @Test
         @DisplayName("needsLibUpdate：缺失 / 多余 jar 判定需要升级，内容一致时无需升级")
         void needsUpdateDetection() throws Exception {
             byte[] content = "dep".getBytes(StandardCharsets.UTF_8);
