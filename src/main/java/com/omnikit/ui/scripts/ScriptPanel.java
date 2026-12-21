@@ -1227,7 +1227,7 @@ public class ScriptPanel extends AbsJPanl {
     
     private void loadProjectsForConfig(FilterComboBox<ProjectItem> projectCombo, FilterComboBox<String> branchCombo, String preselectProjectOrId) {
         projectCombo.clearAllItems();
-        boolean loginPending = !GitLabService.getInstance().isLogin() && GitLabService.getInstance().isAutoLoginInProgress();
+        boolean loginPending = !GitLabService.getInstance().isLogin() && GitLabService.getInstance().isLoginInProgress();
         String msg = GitLabService.getInstance().isLogin() ? "（查询中...）" : loginPending ? "（登录中...）" : "(未登录GitLabl)";
         projectCombo.addItem(new ProjectItem(null, null, msg));
         projectCombo.setEnabled(false);
@@ -1235,10 +1235,9 @@ public class ScriptPanel extends AbsJPanl {
         branchCombo.setEnabled(false);
         if (!GitLabService.getInstance().isLogin()) {
             if (loginPending) {
-                // 启动后的 GitLab 自动登录在后台线程进行：等它结束后再加载，避免弹窗停在“登录中”
+                // 登录（自动登录或手动登录）在后台线程进行：等它真正结束后再刷新，避免超时后永久停留在错误状态
                 Thread waiter = new Thread(() -> {
-                    long deadline = System.currentTimeMillis() + 15_000L;
-                    while (GitLabService.getInstance().isAutoLoginInProgress() && System.currentTimeMillis() < deadline) {
+                    while (GitLabService.getInstance().isLoginInProgress()) {
                         try {
                             Thread.sleep(100);
                         } catch (InterruptedException ex) {
@@ -1254,7 +1253,7 @@ public class ScriptPanel extends AbsJPanl {
                             projectCombo.addItem(new ProjectItem(null, null, "(未登录GitLabl)"));
                         }
                     });
-                }, "wait-gitlab-auto-login");
+                }, "wait-gitlab-login");
                 waiter.setDaemon(true);
                 waiter.start();
             }

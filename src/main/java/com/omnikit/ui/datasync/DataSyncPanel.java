@@ -36,6 +36,9 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import javax.swing.*;
 import javax.swing.border.EmptyBorder;
@@ -103,6 +106,22 @@ import lombok.extern.slf4j.Slf4j;
     
     // ────────── 服务 ──────────
     private final OmniKitService syncService = new OmniKitService();
+    
+    /** PostgreSQL SET search_path 串行执行器：单线程串行，避免快速切换 schema 时乱序及并发使用同一连接 */
+    private final ExecutorService searchPathExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread thread = new Thread(r, "set-search-path");
+        thread.setDaemon(true);
+        return thread;
+    });
+    
+    /** 最近一次 schema 选择序号：用于丢弃已被新选择取代的 search_path 任务 */
+    private volatile long searchPathSeq;
+    
+    /** DDL 生成进行中标记：防止异步化后连续点击重复发起 */
+    private final AtomicBoolean ddlGenerating = new AtomicBoolean(false);
+    
+    /** 表结构比较进行中标记：防止异步化后连续点击重复发起 */
+    private final AtomicBoolean structureComparing = new AtomicBoolean(false);
     
     /**
      * 宿主窗口（弹窗父级）
@@ -422,11 +441,20 @@ import lombok.extern.slf4j.Slf4j;
                     GlobalUtil.removeTargetDataSource();
                 }
             }
-            // 关闭 JDBC 连接可能因网络阻塞，放到后台线程避免卡住 EDT
-            Thread closer = new Thread(() -> DbConnector.closeQuietly(oldConnection), "close-db-connection");
+            final String finalSideLabel = sideLabel;
+            if (isCloseWindow) {
+                // 应用退出路径：随后会执行 System.exit，必须同步关闭，否则守护线程来不及执行导致连接未释放
+                DbConnector.closeQuietly(oldConnection);
+                appendLog(UiConstants.LOG_DISCONNECT + finalSideLabel + "连接已关闭");
+                return;
+            }
+            // 关闭 JDBC 连接可能因网络阻塞，放到后台线程避免卡住 EDT；关闭完成后再记录日志
+            Thread closer = new Thread(() -> {
+                DbConnector.closeQuietly(oldConnection);
+                appendLog(UiConstants.LOG_DISCONNECT + finalSideLabel + "连接已关闭");
+            }, "close-db-connection");
             closer.setDaemon(true);
             closer.start();
-            appendLog(UiConstants.LOG_DISCONNECT + sideLabel + "连接已关闭");
         }
     }
     
@@ -955,18 +983,20 @@ import lombok.extern.slf4j.Slf4j;
         // 切换已有连接的 search_path，确保后续查询使用用户选中的 schema
         ConnectionWrapper connWrapper = side == Side.SOURCE ? srcConn : tgtConn;
         if (connWrapper != null && connWrapper.getConnection() != null && ds.isPostgresql()) {
-            // SET search_path 需要一次 JDBC 往返，放到后台线程避免阻塞 EDT
+            // SET search_path 需要一次 JDBC 往返，放到单线程执行器串行执行避免阻塞 EDT，并丢弃过期的选择任务
+            final long seq = ++searchPathSeq;
             final ConnectionWrapper finalWrapper = connWrapper;
             final String finalSchema = schema;
-            Thread worker = new Thread(() -> {
+            searchPathExecutor.submit(() -> {
+                if (seq != searchPathSeq) {
+                    return; // 已被更新的 schema 选择取代
+                }
                 try (Statement stmt = finalWrapper.getConnection().createStatement()) {
                     stmt.execute("SET search_path TO " + finalSchema + ", public");
                 } catch (Exception ignored) {
                     // 忽略 SET 失败
                 }
-            }, "set-search-path");
-            worker.setDaemon(true);
-            worker.start();
+            });
         }
         
         fetchTablesInBackground(tablePanel, ds, schema);
@@ -1021,6 +1051,10 @@ import lombok.extern.slf4j.Slf4j;
             schema = schemaObj.toString().trim();
         }
         
+        if (!ddlGenerating.compareAndSet(false, true)) {
+            appendLog(UiConstants.LOG_DDL + "DDL 正在生成中，请稍候…");
+            return;
+        }
         appendLog(UiConstants.LOG_DDL + "正在生成 " + checkedTables.size() + " 个表的 DDL…");
         
         final DataSource finalDs = ds;
@@ -1046,6 +1080,7 @@ import lombok.extern.slf4j.Slf4j;
                 final int finalSuccessCount = successCount;
                 final String finalDdl = allDdl.toString();
                 SwingUtilities.invokeLater(() -> {
+                    ddlGenerating.set(false);
                     appendLog(LogUtil.success(
                             LogUtil.logTime() + UiConstants.LOG_DDL + "DDL 生成完成，共 " + finalSuccessCount + "/" + checkedTables.size() + " 个表"));
                     showDdlPreviewDialog(finalDdl, finalDs, finalSchema, checkedTables);
@@ -1053,11 +1088,13 @@ import lombok.extern.slf4j.Slf4j;
             } catch (Throwable t) {
                 log.error("生成表结构 DDL 失败", t);
                 SwingUtilities.invokeLater(() -> {
+                    ddlGenerating.set(false);
                     appendLog(LogUtil.failed(LogUtil.logTime() + UiConstants.LOG_DDL + "DDL 生成失败: " + t.getMessage()));
                     JOptionPane.showMessageDialog(this, "生成 DDL 失败: " + t.getMessage(), "错误", JOptionPane.ERROR_MESSAGE);
                 });
             }
         }, "ddl-generate");
+        worker.setDaemon(true);
         worker.start();
     }
     
@@ -1330,6 +1367,8 @@ import lombok.extern.slf4j.Slf4j;
         waitLabel.setFont(UiConstants.FONT_SANS_12);
         waitPanel.add(waitLabel, BorderLayout.CENTER);
         waitDialog.setContentPane(waitPanel);
+        // 用户点 X 关闭等待框时销毁对话框：既作为取消操作，也避免后台失败后再弹出误导性错误提示
+        waitDialog.setDefaultCloseOperation(WindowConstants.DISPOSE_ON_CLOSE);
         
         Thread worker = new Thread(() -> {
             LinkedHashMap<String, List<String>> allTableColumns = new LinkedHashMap<>();
@@ -1346,8 +1385,9 @@ import lombok.extern.slf4j.Slf4j;
                 final Throwable error = failure;
                 // 无论成功还是异常都必须关闭模态等待框，否则界面会永远停在等待框上
                 SwingUtilities.invokeLater(() -> {
+                    boolean userCancelled = !waitDialog.isDisplayable();
                     waitDialog.dispose();
-                    if (error != null) {
+                    if (error != null && !userCancelled) {
                         JOptionPane.showMessageDialog(ownerFrame, "读取表列信息失败: " + error.getMessage(), "导出失败", JOptionPane.ERROR_MESSAGE);
                     }
                 });
@@ -1417,7 +1457,8 @@ import lombok.extern.slf4j.Slf4j;
         LinkedHashMap<String, List<JCheckBox>> allCheckBoxes = new LinkedHashMap<>();
         
         final Runnable updatePreview = () -> {
-            if (srcConn == null || srcConn.getConnection() == null) {
+            final ConnectionWrapper previewConn = srcConn;
+            if (previewConn == null || previewConn.getConnection() == null) {
                 SwingUtilities.invokeLater(() -> {
                     rightTextArea.setText("-- 源数据库未连接，无法预览");
                     rightTextArea.setCaretPosition(0);
@@ -1425,12 +1466,29 @@ import lombok.extern.slf4j.Slf4j;
                 return;
             }
             
+            // 在 EDT 上快照当前勾选的列：后台线程只使用快照，避免跨线程读取 Swing 组件
+            final Map<String, List<String>> selectedColsByTable = new LinkedHashMap<>();
+            for (Map.Entry<String, List<String>> entry : allTableColumns.entrySet()) {
+                String tableName = entry.getKey();
+                List<String> allCols = entry.getValue();
+                List<String> selectedCols = new ArrayList<>();
+                List<JCheckBox> cbs = allCheckBoxes.get(tableName);
+                if (allCols != null && !allCols.isEmpty() && cbs != null) {
+                    for (JCheckBox cb : cbs) {
+                        if (cb.isSelected()) {
+                            selectedCols.add(cb.getText());
+                        }
+                    }
+                }
+                selectedColsByTable.put(tableName, selectedCols);
+            }
+            
             SwingUtilities.invokeLater(() -> {
                 rightTextArea.setText("-- 正在生成预览…");
                 rightTextArea.setCaretPosition(0);
             });
             
-            new Thread(() -> {
+            Thread previewThread = new Thread(() -> {
                 StringBuilder preview = new StringBuilder();
                 preview.append(buildScriptHeader("INSERT SQL 脚本预览", ds,
                         "-- 预览时间: " + LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")) + "\n", null));
@@ -1438,18 +1496,7 @@ import lombok.extern.slf4j.Slf4j;
                 for (Map.Entry<String, List<String>> entry : allTableColumns.entrySet()) {
                     String tableName = entry.getKey();
                     List<String> allCols = entry.getValue();
-                    List<JCheckBox> cbs = allCheckBoxes.get(tableName);
-                    
-                    List<String> selectedCols = new ArrayList<>();
-                    if (allCols == null || allCols.isEmpty()) {
-                        selectedCols = new ArrayList<>();
-                    } else if (cbs != null) {
-                        for (JCheckBox cb : cbs) {
-                            if (cb.isSelected()) {
-                                selectedCols.add(cb.getText());
-                            }
-                        }
-                    }
+                    List<String> selectedCols = new ArrayList<>(selectedColsByTable.get(tableName));
                     
                     if (selectedCols.isEmpty() && !(allCols == null || allCols.isEmpty())) {
                         preview.append("-- 表 [").append(tableName).append("] 未选择任何列，跳过生成\n\n");
@@ -1460,7 +1507,7 @@ import lombok.extern.slf4j.Slf4j;
                     if (selectedCols.size() == allCols.size()) {
                         selectedCols = new ArrayList<>();
                     }
-                    String script = syncService.exportInsertScript(ds, tableName, srcConn, selectedCols, OmniKitService.LIMIT_COUNT);
+                    String script = syncService.exportInsertScript(ds, tableName, previewConn, selectedCols, OmniKitService.LIMIT_COUNT);
                     preview.append(script).append("\n");
                 }
                 
@@ -1469,7 +1516,9 @@ import lombok.extern.slf4j.Slf4j;
                     rightTextArea.setText(previewText);
                     rightTextArea.setCaretPosition(0);
                 });
-            }).start();
+            }, "export-preview");
+            previewThread.setDaemon(true);
+            previewThread.start();
         };
         
         for (Map.Entry<String, List<String>> entry : allTableColumns.entrySet()) {
@@ -2274,18 +2323,28 @@ import lombok.extern.slf4j.Slf4j;
         if (tgtSchema != null) {
             target.setSchema(tgtSchema);
         }
+        if (!structureComparing.compareAndSet(false, true)) {
+            JOptionPane.showMessageDialog(this, "表结构比较正在进行中，请稍候", "提示", JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
         final ConnectionWrapper[] knownWrappers = new ConnectionWrapper[] {srcConn, tgtConn};
         // 后台执行比较
-        new Thread(() -> {
+        Thread compareThread = new Thread(() -> {
             // 等待连接就绪：轮询等待会阻塞线程，不能放在 EDT 上
             ConnectionWrapper srcWrapper = waitForConnection(knownWrappers[0], Side.SOURCE);
             if (srcWrapper == null || srcWrapper.getConnection() == null) {
-                SwingUtilities.invokeLater(() -> JOptionPane.showMessageDialog(this, "源数据库未连接，请先连接", "提示", JOptionPane.WARNING_MESSAGE));
+                SwingUtilities.invokeLater(() -> {
+                    structureComparing.set(false);
+                    JOptionPane.showMessageDialog(this, "源数据库未连接，请先连接", "提示", JOptionPane.WARNING_MESSAGE);
+                });
                 return;
             }
             ConnectionWrapper tgtWrapper = waitForConnection(knownWrappers[1], Side.TARGET);
             if (tgtWrapper == null || tgtWrapper.getConnection() == null) {
-                SwingUtilities.invokeLater(() -> JOptionPane.showMessageDialog(this, "目标数据库未连接，请先连接", "提示", JOptionPane.WARNING_MESSAGE));
+                SwingUtilities.invokeLater(() -> {
+                    structureComparing.set(false);
+                    JOptionPane.showMessageDialog(this, "目标数据库未连接，请先连接", "提示", JOptionPane.WARNING_MESSAGE);
+                });
                 return;
             }
             try {
@@ -2396,16 +2455,22 @@ import lombok.extern.slf4j.Slf4j;
                 final String finalSummary = summaryHtml.toString();
                 final String finalScripts = allScripts.toString();
                 
-                SwingUtilities.invokeLater(() -> showDiffResultDialog(finalSummaryDetail, finalSummary, finalScripts, finalHasDiff, target));
+                SwingUtilities.invokeLater(() -> {
+                    structureComparing.set(false);
+                    showDiffResultDialog(finalSummaryDetail, finalSummary, finalScripts, finalHasDiff, target);
+                });
                 
             } catch (Exception ex) {
                 log.error("表结构比较失败", ex);
                 SwingUtilities.invokeLater(() -> {
+                    structureComparing.set(false);
                     appendLog(UiConstants.LOG_ERROR + "表结构比较失败: " + ex.getMessage());
                     JOptionPane.showMessageDialog(DataSyncPanel.this, "比较失败: " + ex.getMessage(), "错误", JOptionPane.ERROR_MESSAGE);
                 });
             }
-        }).start();
+        }, "compare-table-structure");
+        compareThread.setDaemon(true);
+        compareThread.start();
     }
     
     /**

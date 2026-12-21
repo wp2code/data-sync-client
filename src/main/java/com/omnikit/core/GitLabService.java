@@ -12,6 +12,8 @@ import java.io.InputStream;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
 import org.gitlab4j.api.GitLabApi;
@@ -39,6 +41,12 @@ public class GitLabService {
     
     /** 自动登录是否进行中：窗口反复激活时防止并发重复登录 */
     private final AtomicBoolean autoLoginInFlight = new AtomicBoolean(false);
+    
+    /** 当前进行中的登录计数（自动登录与手动登录共用）：界面据此等待登录结束后再刷新 */
+    private final AtomicInteger loginInProgress = new AtomicInteger();
+    
+    /** 会话代次：logout 时递增，用于丢弃登出后返回的过期登录结果 */
+    private final AtomicLong authGeneration = new AtomicLong();
     
     /** 上次自动登录尝试时间：失败后按间隔节流重试 */
     private volatile long lastAutoLoginAttemptAt;
@@ -73,10 +81,16 @@ public class GitLabService {
      * @return token
      */
     public synchronized GitLabApi login(GitLabAuthConfig login, boolean isAutoLogin) {
+        long generation = authGeneration.get();
+        loginInProgress.incrementAndGet();
         try {
             final GitLabApi gitLabApi = GitLabApi.oauth2Login(login.getUrl(), login.getUsername(), login.getPassword());
-            this.gitLabClient = gitLabApi;
-            log.info("[GitLab] Login success, url: {}, revision: {}", login.getUrl(), gitLabApi.getVersion().toString());
+            if (authGeneration.get() == generation) {
+                this.gitLabClient = gitLabApi;
+                log.info("[GitLab] Login success, url: {}, revision: {}", login.getUrl(), gitLabApi.getVersion().toString());
+            } else {
+                log.info("[GitLab] 登录完成但会话已登出，丢弃本次登录结果");
+            }
             return gitLabApi;
         } catch (Exception ex) {
             if (isAutoLogin) {
@@ -85,6 +99,8 @@ public class GitLabService {
             }
             log.error("[GitLab] Login failed", ex);
             throw new RuntimeException("[GitLab] Login Failed!" + ex.getMessage(), ex);
+        } finally {
+            loginInProgress.decrementAndGet();
         }
     }
     
@@ -122,16 +138,17 @@ public class GitLabService {
     }
     
     /**
-     * 自动登录是否仍在进行（异步登录尚未完成）：界面据此区分“正在登录”与“确实未登录”
+     * 登录是否仍在进行（含自动登录与手动登录）：界面据此区分“正在登录”与“确实未登录”
      */
-    public boolean isAutoLoginInProgress() {
-        return autoLoginInFlight.get();
+    public boolean isLoginInProgress() {
+        return autoLoginInFlight.get() || loginInProgress.get() > 0;
     }
     
     /**
      * 登出：不加锁，避免后台登录正在持有锁进行 HTTP 请求时把 EDT（应用退出路径）阻塞
      */
     public void logout() {
+        authGeneration.incrementAndGet();
         PROJECT_CACHE.cleanUp();
         BRANCH_CACHE.cleanUp();
         gitLabClient = null;

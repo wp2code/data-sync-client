@@ -3,6 +3,7 @@ package com.omnikit;
 import com.omnikit.core.ProcessContainerService;
 import com.omnikit.ui.OmniKitUI;
 import com.omnikit.ui.UiConstants;
+import com.omnikit.util.EdtWatchdog;
 import com.formdev.flatlaf.FlatDarkLaf;
 import javax.swing.*;
 import org.slf4j.Logger;
@@ -44,6 +45,8 @@ public class Main {
             logger.error("FlatLaf 主题加载失败，回退到系统默认样式", e);
         }
         
+        // 启动 EDT 卡顿监控：事件处理阻塞超过 1 秒时输出 EDT 调用栈，便于定位界面卡死
+        EdtWatchdog.start();
         // 通过 Swing 事件分发线程启动 GUI，保障线程安全
         SwingUtilities.invokeLater(() -> {
             OmniKitUI ui = new OmniKitUI();
